@@ -615,13 +615,29 @@ def to_excel_bytes(
     return buf.getvalue()
 
 
+def read_pts_files(files) -> pd.DataFrame:
+    """Gabungkan satu atau banyak file FlexView_PTS (mis. tarikan per bulan)."""
+    files = list(files) if isinstance(files, (list, tuple)) else [files]
+    frames = []
+    for f in files:
+        name = getattr(f, "name", "?")
+        df = read_table(f, dtype=str)
+        require_columns(df, [PTSF_PO, PTSF_QTY, PTSF_PTS], f"FlexView_PTS ({name})")
+        log.info("FlexView_PTS %s: %d baris", name, len(df))
+        frames.append(df)
+    # baris identik yang muncul di lebih dari satu file (periode tumpang tindih) dibuang
+    merged = pd.concat(frames, ignore_index=True).drop_duplicates()
+    log.info("FlexView_PTS: %d file, %d baris unik", len(files), len(merged))
+    return merged
+
+
 def run_pipeline(
-    zr_file, plan_file, fv_file, pts_file, cfg: KpiConfig
+    zr_file, plan_file, fv_file, pts_files, cfg: KpiConfig
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     zr = read_table(zr_file, dtype={ZR_PO: str, ZR_SO: str, ZR_ITEM: str})
     plan = read_table(plan_file, dtype={PLAN_SO: str})
     fv = read_table(fv_file, dtype=str)
-    pts_src = read_table(pts_file, dtype=str)
+    pts_src = read_pts_files(pts_files)
 
     lines, raw = prepare_zrsd013(zr)
     ex = prepare_plan(plan, lines)
@@ -707,7 +723,11 @@ def main() -> None:
     zr_file = c1.file_uploader("ZRSD013", type=["xlsx", "xlsm", "csv"])
     plan_file = c2.file_uploader("Export Plan", type=["xlsx", "xlsm", "csv"])
     fv_file = c3.file_uploader("FlexView_PGDVendorBooking", type=["xlsx", "xlsm", "csv"])
-    pts_file = c4.file_uploader("FlexView_PTS", type=["xlsx", "xlsm", "csv"])
+    pts_file = c4.file_uploader(
+        "FlexView_PTS (boleh banyak file, mis. per bulan)",
+        type=["xlsx", "xlsm", "csv"],
+        accept_multiple_files=True,
+    )
 
     ready = all([zr_file, plan_file, fv_file, pts_file])
     if st.button("Hitung KPI", type="primary", disabled=not ready):
