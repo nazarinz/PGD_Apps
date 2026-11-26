@@ -1,11 +1,12 @@
 """Vendor Booking KPI - Streamlit app.
 
-Input : ZRSD013, Export Plan, FlexView_PGDVendorBooking
+Input : ZRSD013, Export Plan, FlexView_PGDVendorBooking, FlexView_PTS
 Output: KPI detail per baris ZRSD013 + KPI harian, dipisah sheet 3PL / Non 3PL.
 
 Aturan:
-  Matching PTS -> ZRSD013 : PO + quantity. Total qty baris ZRSD013 dari PO yang
-                            tertera di PTS harus = "Total Line Quantity" FlexView.
+  Matching PTS -> ZRSD013 : FlexView_PTS (Order # + Quantity -> Plan to Ship Numbers),
+                            dicocokkan ke baris ZRSD013 lewat PO + Qty.
+  Data PTS                : FlexView_PGDVendorBooking (Issue Date, ECRD, LSP, Mode)
   Ex-Plan                 : vlookup by SO ke export plan (kolom Ex-Factory); tidak ada -> PODD
   Tanggal acuan           : Estimated Cargo Ready Date (ECRD) -> Ex-Plan -> PODD
   Max Booking             : tanggal acuan - 14 hari
@@ -39,21 +40,21 @@ DEFAULT_3PL_KEYS = ["maersk", "dsv air & sea", "kuehne"]
 DEFAULT_EXCLUDED_STATUS = ["Rejected"]
 ALWAYS_DROP_STATUS = {"canceled", "cancelled"}  # duplikat -> selalu dibuang
 YEAR_ROLLOVER_DAYS = 180   # koreksi tahun untuk tanggal plan tanpa tahun
-MAX_SUBSET_LINES = 300     # batas kandidat baris untuk pencarian kombinasi qty
 
 REMARK_3PL = "3PL"
 REMARK_NON = "Non 3PL"
 REMARK_UNKNOWN = "Unknown"
 
-# status hasil matching PTS -> baris ZRSD013
-M_EXACT = "EXACT"
-M_SUBSET = "SUBSET"
-M_AMBIG = "SUBSET - AMBIGUOUS"
-M_MISMATCH = "QTY MISMATCH"
-M_NO_LINES = "NO LINES AVAILABLE"
-M_NO_TLQ = "NO TOTAL QTY"
+# status per baris ZRSD013
+M_MATCHED = "MATCHED"
+M_CHECK = "MATCHED - CHECK"   # PO+Qty kembar / jumlah baris tidak sama -> pasangan dipilih by urutan item
 M_NOT_BOOKED = "NOT BOOKED"
-M_OK = (M_EXACT, M_SUBSET)
+# status per PTS (sheet PTS Match)
+R_OK = "OK"
+R_CHECK = "CHECK"
+R_PARTIAL = "PARTIAL"
+R_NONE = "NOT MATCHED"
+R_NO_LINES = "NO LINES IN FLEXVIEW_PTS"
 
 ZR_PO, ZR_QTY, ZR_PODD = "PO No.(Full)", "Quanity", "PODD"
 ZR_SO, ZR_ITEM = "SO", "Customer PO item"
@@ -62,17 +63,17 @@ FV_RENAME = {
     "Plan To Ship ID": "PTS",
     "Status": "PTS Status",
     "Consolidator": "LSP",
-    "Total Line Quantity": "TLQ",
 }
 FV_REQUIRED = [
     "Plan To Ship ID",
-    "Po Number(s)",
     "Status",
     "Issue Date",
     "Estimated Cargo Ready Date",
     "Consolidator",
-    "Total Line Quantity",
 ]
+# FlexView_PTS (level baris order)
+PTSF_PO, PTSF_ITEM, PTSF_QTY = "Order #", "Item Line Number", "Quantity"
+PTSF_PTS, PTSF_STATUS = "Plan to Ship Numbers", "Plan to ShipStatus"
 
 # kolom hasil hitung, ditaruh setelah semua kolom asli ZRSD013 (urutan sesuai permintaan)
 COMPUTED_COLS = [
@@ -221,147 +222,141 @@ def prepare_plan(plan: pd.DataFrame, lines: pd.DataFrame) -> pd.DataFrame:
     return ex
 
 
+def _dead_status(status: pd.Series, cfg: KpiConfig) -> pd.Series:
+    """Status yang dibuang: Canceled (duplikat) + status pilihan user (mis. Rejected)."""
+    dead = ALWAYS_DROP_STATUS | {x.strip().lower() for x in cfg.excluded_status}
+    return status.astype(str).str.strip().str.lower().isin(dead)
+
+
 def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
-    """Return 1 baris per PTS dengan daftar PO (PO_list) dan Total Line Quantity."""
-    require_columns(fv, FV_REQUIRED, "FlexView")
+    """Data booking per PTS: Issue Date, ECRD, status, LSP, Mode."""
+    require_columns(fv, FV_REQUIRED, "FlexView_PGDVendorBooking")
 
     fv = fv.rename(columns=FV_RENAME).copy()
     if "Mode" not in fv.columns:
         fv["Mode"] = pd.NA
-        log.warning("FlexView tidak punya kolom Mode")
+        log.warning("FlexView_PGDVendorBooking tidak punya kolom Mode")
 
-    # Status Canceled = duplikat -> hapus
-    canceled = fv["PTS Status"].astype(str).str.strip().str.lower().isin(ALWAYS_DROP_STATUS)
-    log.info("FlexView: %d baris Canceled dibuang", int(canceled.sum()))
-    fv = fv[~canceled].copy()
+    dead = _dead_status(fv["PTS Status"], cfg)
+    log.info("FlexView_PGDVendorBooking: %d baris Canceled/excluded dibuang", int(dead.sum()))
+    fv = fv[~dead].copy()
 
+    fv["PTS"] = clean_text(fv["PTS"])
     fv["Issue Date"] = pd.to_datetime(fv["Issue Date"], errors="coerce")
     fv["Estimated Cargo Ready Date"] = pd.to_datetime(
         fv["Estimated Cargo Ready Date"], errors="coerce"
     )
-    fv["TLQ"] = pd.to_numeric(fv["TLQ"], errors="coerce")
-    fv = fv[~fv["PTS Status"].isin(cfg.excluded_status)]
-
-    sort_src = fv["Create Date"] if "Create Date" in fv.columns else fv["Issue Date"]
-    fv["sort_date"] = pd.to_datetime(sort_src, errors="coerce")
-    fv["PO_raw"] = fv["Po Number(s)"]
-
-    po_series = fv["Po Number(s)"].astype(str).str.split(",").explode()
-    po_series = clean_key(po_series)
-    po_series = po_series[po_series != ""]
-    fv["PO_list"] = po_series.groupby(level=0).agg(list)
-    fv["PO_list"] = fv["PO_list"].map(lambda v: v if isinstance(v, list) else [])
-
     pts = fv.drop_duplicates("PTS", keep="last")[
-        [
-            "PTS", "PO_raw", "PO_list", "TLQ", "Issue Date",
-            "Estimated Cargo Ready Date", "PTS Status", "LSP", "Mode", "sort_date",
-        ]
+        ["PTS", "Issue Date", "Estimated Cargo Ready Date", "PTS Status", "LSP", "Mode"]
     ]
-    log.info("FlexView: %d PTS", len(pts))
+    log.info("FlexView_PGDVendorBooking: %d PTS", len(pts))
     return pts.reset_index(drop=True)
 
 
-def find_subset(qtys: list[int], target: int) -> tuple[list[int] | None, bool]:
-    """Cari subset qty yang jumlahnya = target. Return (indeks, unik?)."""
-    if target <= 0:
-        return None, False
-    reach: dict[int, tuple[int, tuple[int, ...]]] = {0: (1, ())}
-    for i, q in enumerate(qtys):
-        if q <= 0 or q > target:
-            continue
-        for s, (cnt, idx) in list(reach.items()):
-            ns = s + q
-            if ns > target:
-                continue
-            if ns in reach:
-                old_cnt, old_idx = reach[ns]
-                reach[ns] = (min(old_cnt + cnt, 2), old_idx)
-            else:
-                reach[ns] = (cnt, idx + (i,))
-    hit = reach.get(target)
-    if hit is None:
-        return None, False
-    return list(hit[1]), hit[0] == 1
+def prepare_pts_rows(
+    src: pd.DataFrame, booking: pd.DataFrame, cfg: KpiConfig
+) -> pd.DataFrame:
+    """Baris FlexView_PTS: 1 baris = 1 line order di dalam sebuah PTS."""
+    require_columns(src, [PTSF_PO, PTSF_QTY, PTSF_PTS], "FlexView_PTS")
+
+    rows = pd.DataFrame(
+        {
+            "PO_key": clean_key(src[PTSF_PO]),
+            "Qty": pd.to_numeric(src[PTSF_QTY], errors="coerce").fillna(0).astype(int),
+            "PTS": clean_text(src[PTSF_PTS]),
+            "item_no": pd.to_numeric(src[PTSF_ITEM], errors="coerce")
+            if PTSF_ITEM in src.columns
+            else np.nan,
+        }
+    )
+    dead = (
+        _dead_status(src[PTSF_STATUS], cfg)
+        if PTSF_STATUS in src.columns
+        else pd.Series(False, index=src.index)
+    )
+    rows = rows[(rows["PO_key"] != "") & (rows["PTS"] != "") & ~dead]
+
+    # hanya PTS yang valid di FlexView_PGDVendorBooking (Canceled/Rejected sudah dibuang di sana)
+    before = len(rows)
+    rows = rows.merge(booking[["PTS", "Issue Date"]], on="PTS", how="inner")
+    log.info("FlexView_PTS: %d baris, %d dibuang (PTS tidak valid di booking)", before, before - len(rows))
+
+    # 1 line PO hanya boleh masuk 1 PTS: ambil Issue Date paling awal
+    rows = rows.sort_values(["Issue Date", "PTS"])
+    has_item = rows["item_no"].notna()
+    dup = rows[has_item].duplicated(["PO_key", "item_no"], keep="first")
+    rows = pd.concat([rows[has_item][~dup], rows[~has_item]])
+    return rows.reset_index(drop=True)
 
 
 def match_pts_to_lines(
-    lines: pd.DataFrame, pts: pd.DataFrame
+    lines: pd.DataFrame, rows: pd.DataFrame, booking: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Alokasikan tiap PTS ke baris ZRSD013 berdasarkan PO + Total Line Quantity.
+    """Cocokkan baris ZRSD013 ke PTS lewat PO + Qty (FlexView_PTS).
 
-    Pass 1: PTS yang total qty seluruh baris PO-nya = Total Line Quantity.
-    Pass 2: sisanya (urut Create Date) -> cari kombinasi baris yang jumlahnya
-            = Total Line Quantity dari baris yang belum teralokasi.
-    Return (line_map, report).
+    Bila ada beberapa baris dengan PO+Qty sama, dipasangkan menurut urutan item.
+    MATCHED       : jumlah baris ZRSD013 = jumlah baris FlexView_PTS dan semuanya satu PTS.
+    MATCHED-CHECK : selain itu (PO+Qty kembar beda PTS / jumlah tidak sama).
     """
+    lines = lines.assign(item_num=pd.to_numeric(lines["Item"], errors="coerce"))
+    pts_groups = {k: g for k, g in rows.groupby(["PO_key", "Qty"], sort=False)}
+
+    assigned: list[tuple[int, str, str]] = []
+    for key, lg in lines.groupby(["PO_key", "Qty"], sort=False):
+        pg = pts_groups.get(key)
+        if pg is None:
+            continue
+        lg = lg.sort_values(["item_num", "line_id"])
+        pg = pg.sort_values(["item_no", "Issue Date", "PTS"])
+        n = min(len(lg), len(pg))
+        clean = len(lg) == len(pg) and pg["PTS"].nunique() == 1
+        status = M_MATCHED if clean else M_CHECK
+        for lid, pts_id in zip(lg["line_id"].iloc[:n], pg["PTS"].iloc[:n]):
+            assigned.append((int(lid), pts_id, status))
+
+    amap = pd.DataFrame(assigned, columns=["line_id", "PTS", "Match Status"])
+    line_map = amap.merge(booking, on="PTS", how="left")
+
+    # laporan per PTS
+    src = rows.groupby("PTS").agg(PTS_Lines=("Qty", "size"), PTS_Qty=("Qty", "sum"))
     qty = lines.set_index("line_id")["Qty"]
-    by_po = lines.groupby("PO_key")["line_id"].apply(list).to_dict()
-    assigned: dict[int, str] = {}
-    status: dict[str, str] = {}
-    matched: dict[str, int] = {}
-    n_lines: dict[str, int] = {}
-
-    order = pts.sort_values(["sort_date", "PTS"], na_position="last")
-
-    def candidates(po_list: list[str]) -> list[int]:
-        ids: list[int] = []
-        for po in dict.fromkeys(po_list):
-            ids += [i for i in by_po.get(po, []) if i not in assigned]
-        return sorted(ids)
-
-    def assign(pts_id: str, ids: list[int], st_: str) -> None:
-        for i in ids:
-            assigned[i] = pts_id
-        status[pts_id] = st_
-        matched[pts_id] = int(qty.loc[ids].sum()) if ids else 0
-        n_lines[pts_id] = len(ids)
-
-    # Pass 1: cocok penuh
-    for r in order.itertuples():
-        ids = candidates(r.PO_list)
-        if ids and pd.notna(r.TLQ) and int(qty.loc[ids].sum()) == int(r.TLQ):
-            assign(r.PTS, ids, M_EXACT)
-
-    # Pass 2: sisanya
-    for r in order.itertuples():
-        if r.PTS in status:
-            continue
-        ids = candidates(r.PO_list)
-        if not ids:
-            assign(r.PTS, [], M_NO_LINES)
-            continue
-        if pd.isna(r.TLQ):
-            assign(r.PTS, ids, M_NO_TLQ)
-            continue
-        total, tlq = int(qty.loc[ids].sum()), int(r.TLQ)
-        if total == tlq:
-            assign(r.PTS, ids, M_EXACT)
-        elif total < tlq or len(ids) > MAX_SUBSET_LINES:
-            assign(r.PTS, ids, M_MISMATCH)
-        else:
-            picked, unique = find_subset([int(qty.loc[i]) for i in ids], tlq)
-            if picked is None:
-                assign(r.PTS, ids, M_MISMATCH)
-            else:
-                assign(r.PTS, [ids[k] for k in picked], M_SUBSET if unique else M_AMBIG)
-
-    line_map = pd.DataFrame(
-        {"line_id": list(assigned.keys()), "PTS": list(assigned.values())}
-    ).merge(
-        pts[["PTS", "Issue Date", "Estimated Cargo Ready Date", "PTS Status", "LSP", "Mode"]],
-        on="PTS",
-        how="left",
+    amap = amap.assign(Qty=amap["line_id"].map(qty))
+    got = amap.groupby("PTS").agg(
+        Matched_Lines=("line_id", "size"),
+        Matched_Qty=("Qty", "sum"),
+        has_check=("Match Status", lambda x: (x == M_CHECK).any()),
     )
-    line_map["Match Status"] = line_map["PTS"].map(status)
-
-    report = pts[["PTS", "PO_raw", "TLQ", "Issue Date", "PTS Status", "LSP", "Mode"]].copy()
-    report["Matched Qty"] = report["PTS"].map(matched)
-    report["Matched Lines"] = report["PTS"].map(n_lines)
-    report["Match Status"] = report["PTS"].map(status)
-    report["Qty Diff"] = report["Matched Qty"] - report["TLQ"]
-    report = report.rename(columns={"PO_raw": "Po Number(s)", "TLQ": "Total Line Quantity"})
-    log.info("Match: %s", report["Match Status"].value_counts().to_dict())
+    report = (
+        booking.set_index("PTS")
+        .join(src)
+        .join(got)
+        .fillna({"PTS_Lines": 0, "PTS_Qty": 0, "Matched_Lines": 0, "Matched_Qty": 0})
+        .fillna({"has_check": False})
+        .reset_index()
+    )
+    for c in ("PTS_Lines", "PTS_Qty", "Matched_Lines", "Matched_Qty"):
+        report[c] = report[c].astype(int)
+    report["Unmatched Lines"] = report["PTS_Lines"] - report["Matched_Lines"]
+    report["Qty Diff"] = report["Matched_Qty"] - report["PTS_Qty"]
+    report["Match Status"] = np.select(
+        [
+            report["PTS_Lines"] == 0,
+            report["Matched_Lines"] == 0,
+            report["Matched_Lines"] < report["PTS_Lines"],
+            report["has_check"].astype(bool),
+        ],
+        [R_NO_LINES, R_NONE, R_PARTIAL, R_CHECK],
+        default=R_OK,
+    )
+    report = report.rename(
+        columns={
+            "PTS_Lines": "Lines in FlexView_PTS",
+            "PTS_Qty": "FlexView_PTS Qty",
+            "Matched_Lines": "Matched Lines",
+            "Matched_Qty": "Matched Qty",
+        }
+    ).drop(columns=["has_check", "Estimated Cargo Ready Date"])
+    log.info("Match baris: %s", amap["Match Status"].value_counts().to_dict())
     return line_map, report
 
 
@@ -621,16 +616,18 @@ def to_excel_bytes(
 
 
 def run_pipeline(
-    zr_file, plan_file, fv_file, cfg: KpiConfig
+    zr_file, plan_file, fv_file, pts_file, cfg: KpiConfig
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     zr = read_table(zr_file, dtype={ZR_PO: str, ZR_SO: str, ZR_ITEM: str})
     plan = read_table(plan_file, dtype={PLAN_SO: str})
     fv = read_table(fv_file, dtype=str)
+    pts_src = read_table(pts_file, dtype=str)
 
     lines, raw = prepare_zrsd013(zr)
     ex = prepare_plan(plan, lines)
-    pts = prepare_flexview(fv, cfg)
-    line_map, report = match_pts_to_lines(lines, pts)
+    booking = prepare_flexview(fv, cfg)
+    pts_rows = prepare_pts_rows(pts_src, booking, cfg)
+    line_map, report = match_pts_to_lines(lines, pts_rows, booking)
     return build_kpi(lines, raw, ex, line_map, cfg), report
 
 
@@ -639,15 +636,15 @@ def run_pipeline(
 # --------------------------------------------------------------------------- #
 def render_match_summary(report: pd.DataFrame) -> None:
     counts = report["Match Status"].value_counts()
-    bad = report[~report["Match Status"].isin(M_OK)]
+    bad = report[~report["Match Status"].isin([R_OK])]
     st.caption(
-        "Matching PTS ke ZRSD013: "
+        "Matching PTS ke ZRSD013 (PO + Qty): "
         + ", ".join(f"{k}: {v}" for k, v in counts.items())
     )
     if not bad.empty:
         st.warning(
-            f"{len(bad)} PTS tidak cocok sempurna dengan qty ZRSD013 "
-            "(QTY MISMATCH / AMBIGUOUS / NO LINES). Periksa sebelum dipakai."
+            f"{len(bad)} PTS belum cocok sempurna dengan ZRSD013 "
+            "(CHECK / PARTIAL / NOT MATCHED / NO LINES). Periksa sebelum dipakai."
         )
         with st.expander("Lihat PTS yang perlu dicek"):
             st.dataframe(for_display(bad), use_container_width=True, hide_index=True)
@@ -706,12 +703,13 @@ def main() -> None:
             default=DEFAULT_EXCLUDED_STATUS,
         )
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     zr_file = c1.file_uploader("ZRSD013", type=["xlsx", "xlsm", "csv"])
     plan_file = c2.file_uploader("Export Plan", type=["xlsx", "xlsm", "csv"])
     fv_file = c3.file_uploader("FlexView_PGDVendorBooking", type=["xlsx", "xlsm", "csv"])
+    pts_file = c4.file_uploader("FlexView_PTS", type=["xlsx", "xlsm", "csv"])
 
-    ready = all([zr_file, plan_file, fv_file])
+    ready = all([zr_file, plan_file, fv_file, pts_file])
     if st.button("Hitung KPI", type="primary", disabled=not ready):
         cfg = KpiConfig(
             lead_days=int(lead_days),
@@ -721,7 +719,7 @@ def main() -> None:
         )
         try:
             with st.spinner("Menghitung..."):
-                df, report = run_pipeline(zr_file, plan_file, fv_file, cfg)
+                df, report = run_pipeline(zr_file, plan_file, fv_file, pts_file, cfg)
             st.session_state["result"] = (df, report, today, extract_zr_style(zr_file))
         except ValueError as exc:
             st.error(str(exc))
@@ -733,7 +731,7 @@ def main() -> None:
 
     if "result" not in st.session_state:
         if not ready:
-            st.info("Upload ketiga file untuk memulai.")
+            st.info("Upload keempat file untuk memulai.")
         return
 
     df, report, result_today, zr_style = st.session_state["result"]
