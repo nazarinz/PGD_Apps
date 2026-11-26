@@ -1,11 +1,13 @@
 """Vendor Booking KPI - Streamlit app.
 
-Input : ZRSD013, Export Plan, FlexView_PGDVendorBooking, FlexView_PTS
+Menu 1: Pivot FlexView_PTS - ringkas file PTS besar (kolom perlu saja, Quantity dijumlah), download.
+Menu 2: Hitung KPI
+Input : ZRSD013, Export Plan, FlexView_PGDVendorBooking, FlexView_PTS (mentah atau hasil pivot)
 Output: KPI detail per baris ZRSD013 + KPI harian, dipisah sheet 3PL / Non 3PL.
 
 Aturan:
-  Matching PTS -> ZRSD013 : FlexView_PTS (Order # + Quantity -> Plan to Ship Numbers),
-                            dicocokkan ke baris ZRSD013 lewat PO + Qty.
+  Matching PTS -> ZRSD013 : FlexView_PTS (Order # + Article + Quantity -> Plan to Ship Numbers),
+                            dicocokkan ke baris ZRSD013 lewat PO + Article No + Qty.
   Data PTS                : FlexView_PGDVendorBooking (Issue Date, ECRD, LSP, Mode)
   Ex-Plan                 : vlookup by SO ke export plan (kolom Ex-Factory); tidak ada -> PODD
   Tanggal acuan           : Estimated Cargo Ready Date (ECRD) -> Ex-Plan -> PODD
@@ -72,8 +74,17 @@ FV_REQUIRED = [
     "Consolidator",
 ]
 # FlexView_PTS (level baris order)
-PTSF_PO, PTSF_ITEM, PTSF_QTY = "Order #", "Item Line Number", "Quantity"
+PTSF_PO, PTSF_ART, PTSF_QTY = "Order #", "Article Number", "Quantity"
 PTSF_PTS, PTSF_STATUS = "Plan to Ship Numbers", "Plan to ShipStatus"
+PTSF_CRD = "Customer Request Date (CRD)"
+PTSF_PSDD = "PO Statistical Delivery Date (PSDD)"
+PTSF_PODD = "PODD"
+# kolom kunci hasil pivot; Quantity dijumlah per kombinasi kunci (baris per size -> 1 baris per line)
+PTSF_KEYS = [PTSF_PO, PTSF_ART, PTSF_PTS, PTSF_STATUS, PTSF_CRD, PTSF_PSDD, PTSF_PODD]
+PTSF_REQUIRED = [PTSF_PO, PTSF_QTY, PTSF_PTS]
+PTSF_WANTED = set(PTSF_KEYS + [PTSF_QTY])
+CHUNK_ROWS = 200_000
+ZR_ART, ZR_PSDD = "Article No", "PSDD"
 
 # kolom hasil hitung, ditaruh setelah semua kolom asli ZRSD013 (urutan sesuai permintaan)
 COMPUTED_COLS = [
@@ -104,12 +115,30 @@ class KpiConfig:
 # --------------------------------------------------------------------------- #
 # Processing layer (tanpa kode streamlit)
 # --------------------------------------------------------------------------- #
+def sniff_csv(file) -> tuple[str, str]:
+    """Deteksi encoding dan delimiter csv dari 64KB pertama."""
+    file.seek(0)
+    head = file.read(65536)
+    file.seek(0)
+    try:
+        head[:-4].decode("utf-8-sig")
+        enc = "utf-8-sig"
+    except UnicodeDecodeError:
+        enc = "latin-1"
+    lines = head.decode(enc, errors="ignore").splitlines()
+    first = lines[0] if lines else ""
+    sep = max([",", ";", "\t", "|"], key=first.count)
+    return enc, sep
+
+
 def read_table(file, dtype: dict | None = None) -> pd.DataFrame:
     """Baca xlsx/csv dari file upload, rapikan nama kolom."""
     name = getattr(file, "name", "").lower()
     if name.endswith(".csv"):
-        df = pd.read_csv(file, dtype=dtype)
+        enc, sep = sniff_csv(file)
+        df = pd.read_csv(file, dtype=dtype, encoding=enc, sep=sep)
     else:
+        file.seek(0)
         df = pd.read_excel(file, dtype=dtype)
     df.columns = [str(c).strip() for c in df.columns]
     return df
@@ -162,6 +191,8 @@ def prepare_zrsd013(zr: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
             "Item": clean_text(zr[ZR_ITEM]) if ZR_ITEM in zr.columns else "",
             "Qty": pd.to_numeric(zr[ZR_QTY], errors="coerce").fillna(0).astype(int),
             "PODD": pd.to_datetime(zr[ZR_PODD], errors="coerce"),
+            "Art": clean_text(zr[ZR_ART]).str.upper() if ZR_ART in zr.columns else "",
+            "PSDD": pd.to_datetime(zr[ZR_PSDD], errors="coerce") if ZR_PSDD in zr.columns else pd.NaT,
         }
     )
     keep = (lines["PO_key"] != "").to_numpy()
@@ -256,17 +287,18 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
 def prepare_pts_rows(
     src: pd.DataFrame, booking: pd.DataFrame, cfg: KpiConfig
 ) -> pd.DataFrame:
-    """Baris FlexView_PTS: 1 baris = 1 line order di dalam sebuah PTS."""
-    require_columns(src, [PTSF_PO, PTSF_QTY, PTSF_PTS], "FlexView_PTS")
+    """Baris FlexView_PTS (sudah dijumlah): 1 baris = 1 line PO + artikel di dalam sebuah PTS."""
+    require_columns(src, PTSF_REQUIRED, "FlexView_PTS")
 
     rows = pd.DataFrame(
         {
             "PO_key": clean_key(src[PTSF_PO]),
-            "Qty": pd.to_numeric(src[PTSF_QTY], errors="coerce").fillna(0).astype(int),
+            "Art": clean_text(src[PTSF_ART]).str.upper() if PTSF_ART in src.columns else "",
+            "Qty": pd.to_numeric(src[PTSF_QTY], errors="coerce").fillna(0).round().astype(int),
             "PTS": clean_text(src[PTSF_PTS]),
-            "item_no": pd.to_numeric(src[PTSF_ITEM], errors="coerce")
-            if PTSF_ITEM in src.columns
-            else np.nan,
+            "PSDD": pd.to_datetime(src[PTSF_PSDD], errors="coerce")
+            if PTSF_PSDD in src.columns
+            else pd.NaT,
         }
     )
     dead = (
@@ -280,34 +312,34 @@ def prepare_pts_rows(
     before = len(rows)
     rows = rows.merge(booking[["PTS", "Issue Date"]], on="PTS", how="inner")
     log.info("FlexView_PTS: %d baris, %d dibuang (PTS tidak valid di booking)", before, before - len(rows))
-
-    # 1 line PO hanya boleh masuk 1 PTS: ambil Issue Date paling awal
-    rows = rows.sort_values(["Issue Date", "PTS"])
-    has_item = rows["item_no"].notna()
-    dup = rows[has_item].duplicated(["PO_key", "item_no"], keep="first")
-    rows = pd.concat([rows[has_item][~dup], rows[~has_item]])
     return rows.reset_index(drop=True)
 
 
 def match_pts_to_lines(
     lines: pd.DataFrame, rows: pd.DataFrame, booking: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Cocokkan baris ZRSD013 ke PTS lewat PO + Qty (FlexView_PTS).
+    """Cocokkan baris ZRSD013 ke PTS lewat PO + Article + Qty (FlexView_PTS).
 
-    Bila ada beberapa baris dengan PO+Qty sama, dipasangkan menurut urutan item.
+    Bila ada beberapa baris dengan kunci sama, dipasangkan menurut urutan PSDD.
     MATCHED       : jumlah baris ZRSD013 = jumlah baris FlexView_PTS dan semuanya satu PTS.
-    MATCHED-CHECK : selain itu (PO+Qty kembar beda PTS / jumlah tidak sama).
+    MATCHED-CHECK : selain itu (kunci kembar beda PTS / jumlah tidak sama).
     """
     lines = lines.assign(item_num=pd.to_numeric(lines["Item"], errors="coerce"))
-    pts_groups = {k: g for k, g in rows.groupby(["PO_key", "Qty"], sort=False)}
+    # artikel dipakai hanya bila ada di kedua sisi
+    if (rows["Art"] == "").all() or (lines["Art"] == "").all():
+        lines = lines.assign(Art="")
+        rows = rows.assign(Art="")
+
+    keys = ["PO_key", "Art", "Qty"]
+    pts_groups = {k: g for k, g in rows.groupby(keys, sort=False)}
 
     assigned: list[tuple[int, str, str]] = []
-    for key, lg in lines.groupby(["PO_key", "Qty"], sort=False):
+    for key, lg in lines.groupby(keys, sort=False):
         pg = pts_groups.get(key)
         if pg is None:
             continue
-        lg = lg.sort_values(["item_num", "line_id"])
-        pg = pg.sort_values(["item_no", "Issue Date", "PTS"])
+        lg = lg.sort_values(["PSDD", "item_num", "line_id"])
+        pg = pg.sort_values(["PSDD", "Issue Date", "PTS"])
         n = min(len(lg), len(pg))
         clean = len(lg) == len(pg) and pg["PTS"].nunique() == 1
         status = M_MATCHED if clean else M_CHECK
@@ -358,6 +390,88 @@ def match_pts_to_lines(
     ).drop(columns=["has_check", "Estimated Cargo Ready Date"])
     log.info("Match baris: %s", amap["Match Status"].value_counts().to_dict())
     return line_map, report
+
+
+# ---- Pivot FlexView_PTS ----------------------------------------------------
+def aggregate_pts(df: pd.DataFrame) -> pd.DataFrame:
+    """Ambil kolom kunci + Quantity, jumlahkan Quantity untuk kunci yang sama."""
+    keys = [k for k in PTSF_KEYS if k in df.columns]
+    out = df[keys].copy()
+    for k in keys:
+        out[k] = out[k].fillna("").astype(str).str.strip()
+    out[PTSF_QTY] = pd.to_numeric(df[PTSF_QTY], errors="coerce").fillna(0)
+    return out.groupby(keys, as_index=False, sort=False)[PTSF_QTY].sum()
+
+
+def read_pts_compact(file) -> tuple[pd.DataFrame, dict]:
+    """Baca 1 file FlexView_PTS (mentah atau hasil pivot) -> data ringkas + statistik.
+
+    CSV dibaca per potongan dan hanya kolom yang diperlukan, jadi file besar tetap ringan.
+    """
+    name = getattr(file, "name", "?")
+    wanted = lambda c: str(c).strip() in PTSF_WANTED  # noqa: E731
+    if name.lower().endswith(".csv"):
+        enc, sep = sniff_csv(file)
+        chunks = pd.read_csv(
+            file, sep=sep, encoding=enc, dtype=str, usecols=wanted, chunksize=CHUNK_ROWS
+        )
+    else:
+        file.seek(0)
+        chunks = [pd.read_excel(file, dtype=str, usecols=wanted)]
+
+    parts, rows_in, qty_in = [], 0, 0.0
+    for chunk in chunks:
+        chunk.columns = [str(c).strip() for c in chunk.columns]
+        missing = [c for c in PTSF_REQUIRED if c not in chunk.columns]
+        if missing:
+            raise ValueError(f"File FlexView_PTS ({name}): kolom tidak ditemukan -> {', '.join(missing)}")
+        rows_in += len(chunk)
+        qty_in += float(pd.to_numeric(chunk[PTSF_QTY], errors="coerce").fillna(0).sum())
+        parts.append(aggregate_pts(chunk))
+    if not parts:
+        raise ValueError(f"File FlexView_PTS ({name}): tidak ada data.")
+
+    agg = parts[0] if len(parts) == 1 else combine_pts(parts, "sum")
+    stats = {"File": name, "Baris asli": rows_in, "Baris hasil": len(agg), "Qty asli": qty_in}
+    log.info("FlexView_PTS %s: %d -> %d baris", name, rows_in, len(agg))
+    return agg, stats
+
+
+def combine_pts(frames: list[pd.DataFrame], how: str = "max") -> pd.DataFrame:
+    """Gabung beberapa data ringkas. Kunci sama: 'max' (periode tumpang tindih) atau 'sum'."""
+    df = pd.concat(frames, ignore_index=True)
+    keys = [k for k in PTSF_KEYS if k in df.columns]
+    df[keys] = df[keys].fillna("")
+    grouped = df.groupby(keys, as_index=False, sort=False)[PTSF_QTY]
+    return grouped.max() if how == "max" else grouped.sum()
+
+
+def finalize_pts(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.sort_values([k for k in PTSF_KEYS[:3] if k in df.columns]).reset_index(drop=True)
+    if (out[PTSF_QTY] % 1 == 0).all():
+        out[PTSF_QTY] = out[PTSF_QTY].astype("int64")
+    return out
+
+
+def pts_to_excel_bytes(df: pd.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+        df.to_excel(writer, sheet_name="FlexView_PTS", index=False)
+        ws, text = writer.sheets["FlexView_PTS"], writer.book.add_format({"num_format": "@"})
+        for i, col in enumerate(df.columns):
+            ws.set_column(i, i, max(12, min(40, len(col) + 2)), text if col in PTSF_KEYS else None)
+        ws.freeze_panes(1, 0)
+        ws.autofilter(0, 0, max(len(df), 1), len(df.columns) - 1)
+    return buf.getvalue()
+
+
+def read_pts_files(files) -> pd.DataFrame:
+    """Satu atau banyak file FlexView_PTS (mentah/hasil pivot) -> data ringkas gabungan."""
+    files = list(files) if isinstance(files, (list, tuple)) else [files]
+    frames = [read_pts_compact(f)[0] for f in files]
+    merged = frames[0] if len(frames) == 1 else combine_pts(frames, "max")
+    log.info("FlexView_PTS: %d file, %d baris", len(files), len(merged))
+    return merged
 
 
 def classify_lsp(lsp: pd.Series, keys: tuple[str, ...]) -> pd.Series:
@@ -615,22 +729,6 @@ def to_excel_bytes(
     return buf.getvalue()
 
 
-def read_pts_files(files) -> pd.DataFrame:
-    """Gabungkan satu atau banyak file FlexView_PTS (mis. tarikan per bulan)."""
-    files = list(files) if isinstance(files, (list, tuple)) else [files]
-    frames = []
-    for f in files:
-        name = getattr(f, "name", "?")
-        df = read_table(f, dtype=str)
-        require_columns(df, [PTSF_PO, PTSF_QTY, PTSF_PTS], f"FlexView_PTS ({name})")
-        log.info("FlexView_PTS %s: %d baris", name, len(df))
-        frames.append(df)
-    # baris identik yang muncul di lebih dari satu file (periode tumpang tindih) dibuang
-    merged = pd.concat(frames, ignore_index=True).drop_duplicates()
-    log.info("FlexView_PTS: %d file, %d baris unik", len(files), len(merged))
-    return merged
-
-
 def run_pipeline(
     zr_file, plan_file, fv_file, pts_files, cfg: KpiConfig
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -700,8 +798,80 @@ def render_part(remark: str, part: pd.DataFrame, today: pd.Timestamp) -> None:
     )
 
 
-def main() -> None:
-    st.set_page_config(page_title="Vendor Booking KPI", layout="wide")
+def render_pivot_page() -> None:
+    st.title("Pivot FlexView_PTS")
+    st.caption(
+        "Ringkas file FlexView_PTS yang besar: hanya kolom yang diperlukan, Quantity dijumlah untuk "
+        "baris dengan info yang sama (mis. baris per size). Download hasilnya, lalu upload langsung "
+        "di menu Hitung KPI tanpa pivot ulang."
+    )
+    files = st.file_uploader(
+        "FlexView_PTS (boleh banyak file, mis. per bulan)",
+        type=["xlsx", "xlsm", "csv"],
+        accept_multiple_files=True,
+        key="pivot_files",
+    )
+    mode = st.radio(
+        "Jika baris yang sama muncul di lebih dari satu file",
+        ["Ambil yang terbesar (periode tarikan tumpang tindih)", "Jumlahkan"],
+        key="pivot_mode",
+    )
+    st.caption("Kolom dipakai: " + ", ".join(PTSF_KEYS) + " + Quantity (dijumlah).")
+
+    if st.button("Pivot", type="primary", disabled=not files, key="pivot_run"):
+        try:
+            frames, stats = [], []
+            bar = st.progress(0.0, text="Membaca file...")
+            for i, f in enumerate(files, start=1):
+                agg, st_ = read_pts_compact(f)
+                frames.append(agg)
+                stats.append(st_)
+                bar.progress(i / len(files), text=f"{i}/{len(files)} file selesai")
+            how = "max" if mode.startswith("Ambil") else "sum"
+            result = finalize_pts(frames[0] if len(frames) == 1 else combine_pts(frames, how))
+            st.session_state["pivot_result"] = (result, pd.DataFrame(stats))
+        except ValueError as exc:
+            st.error(str(exc))
+            st.session_state.pop("pivot_result", None)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Pivot gagal")
+            st.error(f"Terjadi error saat memproses file: {exc}")
+            st.session_state.pop("pivot_result", None)
+
+    if "pivot_result" not in st.session_state:
+        return
+    result, stats_df = st.session_state["pivot_result"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Baris asli", f"{int(stats_df['Baris asli'].sum()):,}")
+    c2.metric("Baris hasil pivot", f"{len(result):,}")
+    c3.metric("Qty asli (semua file)", f"{int(stats_df['Qty asli'].sum()):,}")
+    c4.metric("Qty hasil pivot", f"{int(result[PTSF_QTY].sum()):,}")
+    if int(stats_df["Qty asli"].sum()) != int(result[PTSF_QTY].sum()):
+        st.info(
+            "Qty hasil berbeda dari total asli karena ada baris yang sama di lebih dari satu file "
+            "(periode tumpang tindih) dan diambil yang terbesar."
+        )
+    st.dataframe(stats_df, use_container_width=True, hide_index=True)
+
+    xlsx = pts_to_excel_bytes(result)
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        f"Download Excel ({len(xlsx) / 1_048_576:.1f} MB)",
+        data=xlsx,
+        file_name="FlexView_PTS_pivot.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    d2.download_button(
+        "Download CSV",
+        data=result.to_csv(index=False).encode("utf-8-sig"),
+        file_name="FlexView_PTS_pivot.csv",
+        mime="text/csv",
+    )
+    st.dataframe(result.head(200), use_container_width=True, hide_index=True)
+
+
+def render_kpi_page() -> None:
     st.title("Vendor Booking KPI")
 
     with st.sidebar:
@@ -724,9 +894,10 @@ def main() -> None:
     plan_file = c2.file_uploader("Export Plan", type=["xlsx", "xlsm", "csv"])
     fv_file = c3.file_uploader("FlexView_PGDVendorBooking", type=["xlsx", "xlsm", "csv"])
     pts_file = c4.file_uploader(
-        "FlexView_PTS (boleh banyak file, mis. per bulan)",
+        "FlexView_PTS (mentah atau hasil pivot; boleh banyak file)",
         type=["xlsx", "xlsm", "csv"],
         accept_multiple_files=True,
+        key="kpi_pts_files",
     )
 
     ready = all([zr_file, plan_file, fv_file, pts_file])
@@ -776,6 +947,16 @@ def main() -> None:
     for tab, (remark, part) in zip(tabs, parts.items()):
         with tab:
             render_part(remark, part, result_today)
+
+
+def main() -> None:
+    st.set_page_config(page_title="Vendor Booking KPI", layout="wide")
+    page = st.sidebar.radio("Menu", ["Pivot FlexView_PTS", "Hitung KPI"], key="page")
+    st.sidebar.divider()
+    if page == "Pivot FlexView_PTS":
+        render_pivot_page()
+    else:
+        render_kpi_page()
 
 
 if __name__ == "__main__":
