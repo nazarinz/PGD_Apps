@@ -52,10 +52,10 @@ REMARK_UNKNOWN = "Unknown"
 
 # status per baris ZRSD013
 M_MATCHED = "MATCHED"
-M_QTY_ONLY = "QTY ONLY (CRD BEDA)"   # PO + artikel + qty cocok, CRD berbeda
-M_PO_ART_CRD = "PO+ART+CRD ONLY"     # PO + artikel + CRD cocok, qty beda (mis. line dipecah ke beberapa PTS)
-M_PO_ART = "PO+ARTICLE ONLY"         # PO + artikel cocok, CRD dan qty beda
-M_PO_EF = "PO ONLY (EX-FACTORY)"     # PO tercantum di FlexView_PGDVendorBooking, dipilih lewat Ex-Factory Date ~ CRD
+M_PO_ART_DATE = "PO+ART+DATE ONLY"        # PO + artikel + PSDD + PODD cocok, qty beda (mis. line dipecah)
+M_QTY_ONLY = "QTY ONLY (TANGGAL BEDA)"   # PO + artikel + qty cocok, PSDD/PODD berbeda
+M_PO_ART = "PO+ARTICLE ONLY"             # PO + artikel cocok, tanggal dan qty beda
+M_PO_EF = "PO ONLY (EX-FACTORY)"         # PO tercantum di FlexView_PGDVendorBooking, dipilih lewat Ex-Factory Date ~ PODD
 M_PO_ONLY = "PO ONLY"                # PO tercantum di FlexView_PGDVendorBooking tanpa pembeda
 M_CHECK = "MATCHED - CHECK"   # kunci kembar beda PTS / jumlah baris tidak sama -> pasangan dipilih by urutan PSDD
 M_NOT_BOOKED = "NOT BOOKED"
@@ -327,8 +327,8 @@ def prepare_pts_rows(
             "PSDD": pd.to_datetime(src[PTSF_PSDD], errors="coerce")
             if PTSF_PSDD in src.columns
             else pd.NaT,
-            "CRD": pd.to_datetime(src[PTSF_CRD], errors="coerce")
-            if PTSF_CRD in src.columns
+            "PODD": pd.to_datetime(src[PTSF_PODD], errors="coerce")
+            if PTSF_PODD in src.columns
             else pd.NaT,
         }
     )
@@ -354,6 +354,7 @@ def pair_stage(
     keys: list[str],
     status_clean: str,
     status_check: str,
+    by_qty: bool = False,
 ) -> tuple[list[tuple[int, str, str]], list[int]]:
     """Pasangkan baris ZRSD013 dengan baris FlexView_PTS per grup kunci (1 baris PTS dipakai 1 kali)."""
     out: list[tuple[int, str, str]] = []
@@ -365,10 +366,14 @@ def pair_stage(
         pg = pts_groups.get(key)
         if pg is None:
             continue
-        lg = lg.sort_values(["PSDD", "item_num", "line_id"])
         if len(pg) > len(lg):  # PTS kembar (mis. rebooking): pilih yang Accepted & Active dulu
             pg = pg.sort_values(["prio", "Issue Date", "PTS"]).head(len(lg))
-        pg = pg.sort_values(["PSDD", "Issue Date", "PTS"])
+        if by_qty:  # qty tidak sama persis: pasangkan yang terbesar dengan yang terbesar
+            lg = lg.sort_values(["Qty", "item_num", "line_id"], ascending=[False, True, True])
+            pg = pg.sort_values(["Qty", "Issue Date", "PTS"], ascending=[False, True, True])
+        else:
+            lg = lg.sort_values(["PSDD", "item_num", "line_id"])
+            pg = pg.sort_values(["PSDD", "Issue Date", "PTS"])
         n = min(len(lg), len(pg))
         clean = len(lg) == len(pg) and pg["PTS"].nunique() == 1
         status = status_clean if clean else status_check
@@ -381,40 +386,45 @@ def pair_stage(
 def match_pts_to_lines(
     lines: pd.DataFrame, rows: pd.DataFrame, booking: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Cocokkan baris ZRSD013 ke PTS. Kunci: PO + Article + CRD + Qty, lalu berangsur longgar.
+    """Cocokkan baris ZRSD013 ke PTS. Kunci: PO + Article + PSDD + PODD + Qty, lalu berangsur longgar.
 
-    CRD: ZRSD013 'CRD' = FlexView_PTS 'Customer Request Date (CRD)' = FlexView_PGDVendorBooking 'Ex-Factory Date'.
+    Tanggal pembeda = PSDD dan PODD (sama persis di ZRSD013 dan FlexView_PTS). 'Customer Request Date (CRD)'
+    di FlexView_PTS mengikuti PSDD, bukan CRD ZRSD013 (CRD ZRSD013 bisa berubah), jadi tidak dipakai sebagai kunci.
     Urutan (baris yang sudah dapat PTS tidak diproses lagi):
-      1. PO+Article+CRD+Qty   -> MATCHED (satu PTS & jumlah sama) / MATCHED - CHECK
-      2. PO+Article+Qty       -> QTY ONLY (CRD BEDA)
-      3. PO+Article+CRD       -> PO+ART+CRD ONLY   (qty beda, mis. line dipecah)
-      4. PO+Article           -> PO+ARTICLE ONLY
-      5. PO di Po Number(s) booking, PTS dengan Ex-Factory Date terdekat <= CRD -> PO ONLY (EX-FACTORY)
+      1. PO+Article+PSDD+PODD+Qty -> MATCHED (satu PTS & jumlah sama) / MATCHED - CHECK
+      2. PO+Article+PSDD+PODD     -> PO+ART+DATE ONLY      (qty beda, mis. line dipecah)
+      3. PO+Article+Qty           -> QTY ONLY (TANGGAL BEDA)
+      4. PO+Article               -> PO+ARTICLE ONLY
+      5. PO di Po Number(s) booking, PTS dengan Ex-Factory Date terdekat <= PODD -> PO ONLY (EX-FACTORY)
       6. PO di Po Number(s) booking tanpa pembeda -> PO ONLY
     Bila PO ada di >1 PTS: dipilih Accepted & Is Active = Y, lalu Issue Date paling awal.
     """
     lines = lines.assign(item_num=pd.to_numeric(lines["Item"], errors="coerce"))
-    lines["CRD"] = lines["CRD"].astype("datetime64[ns]")
     rows = rows.copy()
-    rows["CRD"] = rows["CRD"].astype("datetime64[ns]")
+    for df_ in (lines, rows):
+        for c in ("PSDD", "PODD"):
+            df_[c] = df_[c].astype("datetime64[ns]")
 
-    # artikel / CRD dipakai hanya bila ada di kedua sisi
+    # artikel / tanggal dipakai hanya bila ada di kedua sisi
     if (rows["Art"] == "").all() or (lines["Art"] == "").all():
         lines = lines.assign(Art="")
         rows = rows.assign(Art="")
-    if rows["CRD"].isna().all() or lines["CRD"].isna().all():
-        lines = lines.assign(CRD_k=SENTINEL_DATE)
-        rows = rows.assign(CRD_k=SENTINEL_DATE)
-    else:
-        lines = lines.assign(CRD_k=lines["CRD"].fillna(SENTINEL_DATE))
-        rows = rows.assign(CRD_k=rows["CRD"].fillna(SENTINEL_DATE))
+    for c in ("PSDD", "PODD"):
+        if rows[c].isna().all() or lines[c].isna().all():
+            lines[f"{c}_k"], rows[f"{c}_k"] = SENTINEL_DATE, SENTINEL_DATE
+        else:
+            lines[f"{c}_k"] = lines[c].fillna(SENTINEL_DATE)
+            rows[f"{c}_k"] = rows[c].fillna(SENTINEL_DATE)
 
-    # tahap 1-2: pasangan baris-ke-baris
-    a1, u1 = pair_stage(lines, rows, ["PO_key", "Art", "CRD_k", "Qty"], M_MATCHED, M_CHECK)
+    # tahap 1-3: pasangan baris-ke-baris (1 baris PTS dipakai 1 kali)
+    a1, u1 = pair_stage(lines, rows, ["PO_key", "Art", "PSDD_k", "PODD_k", "Qty"], M_MATCHED, M_CHECK)
     todo = lines[~lines["line_id"].isin([a[0] for a in a1])]
-    a2, u2 = pair_stage(todo, rows[~rows["row_id"].isin(u1)], ["PO_key", "Art", "Qty"], M_QTY_ONLY, M_QTY_ONLY)
-    paired = a1 + a2
-    amap = pd.DataFrame(paired, columns=["line_id", "PTS", "Match Status"])
+    left_rows = rows[~rows["row_id"].isin(u1)]
+    a2, u2 = pair_stage(todo, left_rows, ["PO_key", "Art", "PSDD_k", "PODD_k"], M_PO_ART_DATE, M_PO_ART_DATE, by_qty=True)
+    todo = todo[~todo["line_id"].isin([a[0] for a in a2])]
+    left_rows = left_rows[~left_rows["row_id"].isin(u2)]
+    a3, _ = pair_stage(todo, left_rows, ["PO_key", "Art", "Qty"], M_QTY_ONLY, M_QTY_ONLY)
+    amap = pd.DataFrame(a1 + a2 + a3, columns=["line_id", "PTS", "Match Status"])
     exact = amap.copy()   # laporan per PTS hanya dari pasangan baris-ke-baris
 
     best_first = rows.sort_values(["prio", "Issue Date", "PTS"])
@@ -424,9 +434,7 @@ def match_pts_to_lines(
         hit = left.merge(cand, on=on, how="inner")[["line_id", "PTS"]].assign(**{"Match Status": status})
         return pd.concat([done, hit], ignore_index=True)
 
-    # tahap 3-4: PO+Article+CRD, lalu PO+Article
-    amap = add_fallback(amap, best_first.drop_duplicates(["PO_key", "Art", "CRD_k"])[["PO_key", "Art", "CRD_k", "PTS"]],
-                        ["PO_key", "Art", "CRD_k"], M_PO_ART_CRD)
+    # tahap 4: PO+Article saja
     amap = add_fallback(amap, best_first.drop_duplicates(["PO_key", "Art"])[["PO_key", "Art", "PTS"]],
                         ["PO_key", "Art"], M_PO_ART)
 
@@ -437,14 +445,15 @@ def match_pts_to_lines(
         .assign(PO_key=lambda d: clean_key(d["PO_key"]))
         .query("PO_key != ''")[["PO_key", "PTS", "EF", "prio", "Issue Date"]]
     )
-    left = lines.loc[~lines["line_id"].isin(amap["line_id"]), ["line_id", "PO_key", "CRD"]]
+    left = lines.loc[~lines["line_id"].isin(amap["line_id"]), ["line_id", "PO_key", "PODD", "PSDD"]]
+    left = left.assign(REF=left["PODD"].fillna(left["PSDD"]))
     cand = po_all[po_all["EF"].notna()].astype({"EF": "datetime64[ns]"}).sort_values(
         ["EF", "prio", "Issue Date", "PTS"], ascending=[True, False, False, False]
     )
-    with_crd = left[left["CRD"].notna()].sort_values("CRD")
-    if not with_crd.empty and not cand.empty:
+    with_ref = left[left["REF"].notna()].sort_values("REF")
+    if not with_ref.empty and not cand.empty:
         asof = pd.merge_asof(
-            with_crd, cand[["PO_key", "PTS", "EF"]], left_on="CRD", right_on="EF",
+            with_ref, cand[["PO_key", "PTS", "EF"]], left_on="REF", right_on="EF",
             by="PO_key", direction="backward",
         ).dropna(subset=["PTS"])
         amap = pd.concat(
@@ -536,7 +545,7 @@ def read_pts_compact(file, dedupe: bool = True) -> tuple[pd.DataFrame, dict]:
         file.seek(0)
         chunks = [pd.read_excel(file, dtype=str, usecols=wanted)]
 
-    parts, rows_in, qty_in = [], 0, 0.0
+    parts, rows_in, qty_in, rows_sci = [], 0, 0.0, 0
     for chunk in chunks:
         chunk.columns = [str(c).strip() for c in chunk.columns]
         missing = [c for c in PTSF_REQUIRED if c not in chunk.columns]
@@ -544,7 +553,10 @@ def read_pts_compact(file, dedupe: bool = True) -> tuple[pd.DataFrame, dict]:
             raise ValueError(f"File FlexView_PTS ({name}): kolom tidak ditemukan -> {', '.join(missing)}")
         rows_in += len(chunk)
         qty_in += float(pd.to_numeric(chunk[PTSF_QTY], errors="coerce").fillna(0).sum())
-        parts.append(aggregate_pts(chunk, dedupe))
+        # PTS berformat ilmiah (6.15005E+11) = file pernah dibuka/disimpan Excel, presisi hilang -> tidak bisa dipakai
+        sci = chunk[PTSF_PTS].astype(str).str.strip().str.fullmatch(r"\d+(\.\d+)?[eE][+-]?\d+").fillna(False)
+        rows_sci += int(sci.sum())
+        parts.append(aggregate_pts(chunk[~sci], dedupe))
     if not parts:
         raise ValueError(f"File FlexView_PTS ({name}): tidak ada data.")
 
@@ -556,6 +568,7 @@ def read_pts_compact(file, dedupe: bool = True) -> tuple[pd.DataFrame, dict]:
         "Baris hasil": len(agg),
         "Qty asli": qty_in,
         "Qty setelah buang duplikat": float(agg[PTSF_QTY].sum()),
+        "Baris PTS format ilmiah (E+) dibuang": rows_sci,
     }
     log.info("FlexView_PTS %s: %d -> %d baris", name, rows_in, len(agg))
     return agg, stats
@@ -982,6 +995,13 @@ def render_pivot_page() -> None:
             f"{qty_raw - qty_out:,} Qty dibuang karena duplikat (baris yang sama dengan PO + Item Line "
             "Number + PTS, termasuk yang tumpang tindih antar file). Bandingkan Qty per PTS dengan "
             "'Total Line Quantity' di FlexView_PGDVendorBooking lewat sheet PTS Match pada hasil KPI."
+        )
+    n_sci = int(stats_df["Baris PTS format ilmiah (E+) dibuang"].sum())
+    if n_sci:
+        st.warning(
+            f"{n_sci:,} baris punya Plan to Ship Numbers berformat ilmiah (mis. 6.15005E+11) dan dibuang, karena "
+            "angka PTS-nya sudah rusak (kemungkinan file CSV pernah dibuka dan disimpan di Excel). Tarik ulang "
+            "file tersebut dari FlexView dan jangan disimpan ulang lewat Excel."
         )
     st.dataframe(stats_df, use_container_width=True, hide_index=True)
 
