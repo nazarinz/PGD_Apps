@@ -49,6 +49,8 @@ REMARK_UNKNOWN = "Unknown"
 
 # status per baris ZRSD013
 M_MATCHED = "MATCHED"
+M_PO_ART = "PO+ARTICLE ONLY"  # fallback: PO + artikel cocok, qty beda (mis. line dipecah ke beberapa PTS)
+M_PO_ONLY = "PO ONLY"          # fallback: PO tercantum di Po Number(s) FlexView_PGDVendorBooking
 M_CHECK = "MATCHED - CHECK"   # PO+Qty kembar / jumlah baris tidak sama -> pasangan dipilih by urutan item
 M_NOT_BOOKED = "NOT BOOKED"
 # status per PTS (sheet PTS Match)
@@ -66,6 +68,7 @@ FV_RENAME = {
     "Status": "PTS Status",
     "Consolidator": "LSP",
 }
+BOOKING_COLS = ["PTS", "Issue Date", "Estimated Cargo Ready Date", "PTS Status", "LSP", "Mode"]
 FV_REQUIRED = [
     "Plan To Ship ID",
     "Status",
@@ -277,9 +280,8 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
     fv["Estimated Cargo Ready Date"] = pd.to_datetime(
         fv["Estimated Cargo Ready Date"], errors="coerce"
     )
-    pts = fv.drop_duplicates("PTS", keep="last")[
-        ["PTS", "Issue Date", "Estimated Cargo Ready Date", "PTS Status", "LSP", "Mode"]
-    ]
+    fv["PO_list_raw"] = fv["Po Number(s)"] if "Po Number(s)" in fv.columns else ""
+    pts = fv.drop_duplicates("PTS", keep="last")[BOOKING_COLS + ["PO_list_raw"]]
     log.info("FlexView_PGDVendorBooking: %d PTS", len(pts))
     return pts.reset_index(drop=True)
 
@@ -323,6 +325,10 @@ def match_pts_to_lines(
     Bila ada beberapa baris dengan kunci sama, dipasangkan menurut urutan PSDD.
     MATCHED       : jumlah baris ZRSD013 = jumlah baris FlexView_PTS dan semuanya satu PTS.
     MATCHED-CHECK : selain itu (kunci kembar beda PTS / jumlah tidak sama).
+    Fallback bagi baris yang tidak cocok persis:
+    PO+ARTICLE ONLY : PO + artikel ada di FlexView_PTS tapi qty beda (mis. line dipecah ke beberapa PTS).
+    PO ONLY         : PO tercantum di kolom Po Number(s) FlexView_PGDVendorBooking.
+    Pada fallback dipakai PTS dengan Issue Date paling awal.
     """
     lines = lines.assign(item_num=pd.to_numeric(lines["Item"], errors="coerce"))
     # artikel dipakai hanya bila ada di kedua sisi
@@ -347,19 +353,41 @@ def match_pts_to_lines(
             assigned.append((int(lid), pts_id, status))
 
     amap = pd.DataFrame(assigned, columns=["line_id", "PTS", "Match Status"])
-    line_map = amap.merge(booking, on="PTS", how="left")
+
+    # fallback untuk baris yang belum dapat PTS (kolom Match Status menandai tingkat keyakinan)
+    def add_fallback(done: pd.DataFrame, cand: pd.DataFrame, on: list[str], status: str) -> pd.DataFrame:
+        left = lines.loc[~lines["line_id"].isin(done["line_id"]), ["line_id"] + on]
+        hit = left.merge(cand, on=on, how="inner")[["line_id", "PTS"]].assign(**{"Match Status": status})
+        return pd.concat([done, hit], ignore_index=True)
+
+    first_by_art = (
+        rows.sort_values(["Issue Date", "PTS"]).drop_duplicates(["PO_key", "Art"])[["PO_key", "Art", "PTS"]]
+    )
+    po_map = (
+        booking.assign(PO_key=booking["PO_list_raw"].astype(str).str.split(","))
+        .explode("PO_key")
+        .assign(PO_key=lambda d: clean_key(d["PO_key"]))
+        .query("PO_key != ''")
+        .sort_values(["Issue Date", "PTS"])
+        .drop_duplicates("PO_key")[["PO_key", "PTS"]]
+    )
+    exact = amap.copy()
+    amap = add_fallback(amap, first_by_art, ["PO_key", "Art"], M_PO_ART)
+    amap = add_fallback(amap, po_map, ["PO_key"], M_PO_ONLY)
+    line_map = amap.merge(booking[BOOKING_COLS], on="PTS", how="left")
 
     # laporan per PTS
     src = rows.groupby("PTS").agg(PTS_Lines=("Qty", "size"), PTS_Qty=("Qty", "sum"))
     qty = lines.set_index("line_id")["Qty"]
-    amap = amap.assign(Qty=amap["line_id"].map(qty))
+    amap_all = amap
+    amap = exact.assign(Qty=exact["line_id"].map(qty))   # laporan PTS hanya dari match persis
     got = amap.groupby("PTS").agg(
         Matched_Lines=("line_id", "size"),
         Matched_Qty=("Qty", "sum"),
         has_check=("Match Status", lambda x: (x == M_CHECK).any()),
     )
     report = (
-        booking.set_index("PTS")
+        booking[BOOKING_COLS].set_index("PTS")
         .join(src)
         .join(got)
         .fillna({"PTS_Lines": 0, "PTS_Qty": 0, "Matched_Lines": 0, "Matched_Qty": 0})
@@ -388,7 +416,7 @@ def match_pts_to_lines(
             "Matched_Qty": "Matched Qty",
         }
     ).drop(columns=["has_check", "Estimated Cargo Ready Date"])
-    log.info("Match baris: %s", amap["Match Status"].value_counts().to_dict())
+    log.info("Match baris: %s", amap_all["Match Status"].value_counts().to_dict())
     return line_map, report
 
 
@@ -936,6 +964,8 @@ def render_kpi_page() -> None:
     )
 
     render_match_summary(report)
+    line_counts = df["Match Status"].value_counts()
+    st.caption("Status matching per baris ZRSD013: " + ", ".join(f"{k}: {v}" for k, v in line_counts.items()))
 
     if REMARK_UNKNOWN in parts:
         st.warning(
