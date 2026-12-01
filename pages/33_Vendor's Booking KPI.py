@@ -281,7 +281,16 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
         fv["Estimated Cargo Ready Date"], errors="coerce"
     )
     fv["PO_list_raw"] = fv["Po Number(s)"] if "Po Number(s)" in fv.columns else ""
-    pts = fv.drop_duplicates("PTS", keep="last")[BOOKING_COLS + ["PO_list_raw"]]
+
+    # prioritas bila satu PO ada di >1 PTS: 0 = Accepted & Is Active Y, 1 = Is Active Y, 2 = sisanya
+    accepted = fv["PTS Status"].astype(str).str.strip().str.lower() == "accepted"
+    if "Is Active" in fv.columns:
+        active = fv["Is Active"].astype(str).str.strip().str.upper() == "Y"
+    else:
+        active = pd.Series(True, index=fv.index)
+    fv["prio"] = np.select([accepted & active, active], [0, 1], default=2)
+
+    pts = fv.drop_duplicates("PTS", keep="last")[BOOKING_COLS + ["prio", "PO_list_raw"]]
     log.info("FlexView_PGDVendorBooking: %d PTS", len(pts))
     return pts.reset_index(drop=True)
 
@@ -312,7 +321,7 @@ def prepare_pts_rows(
 
     # hanya PTS yang valid di FlexView_PGDVendorBooking (Canceled/Rejected sudah dibuang di sana)
     before = len(rows)
-    rows = rows.merge(booking[["PTS", "Issue Date"]], on="PTS", how="inner")
+    rows = rows.merge(booking[["PTS", "Issue Date", "prio"]], on="PTS", how="inner")
     log.info("FlexView_PTS: %d baris, %d dibuang (PTS tidak valid di booking)", before, before - len(rows))
     return rows.reset_index(drop=True)
 
@@ -328,7 +337,7 @@ def match_pts_to_lines(
     Fallback bagi baris yang tidak cocok persis:
     PO+ARTICLE ONLY : PO + artikel ada di FlexView_PTS tapi qty beda (mis. line dipecah ke beberapa PTS).
     PO ONLY         : PO tercantum di kolom Po Number(s) FlexView_PGDVendorBooking.
-    Pada fallback dipakai PTS dengan Issue Date paling awal.
+    Bila PO ada di >1 PTS: dipilih yang Accepted & Is Active = Y, lalu Issue Date paling awal.
     """
     lines = lines.assign(item_num=pd.to_numeric(lines["Item"], errors="coerce"))
     # artikel dipakai hanya bila ada di kedua sisi
@@ -345,6 +354,8 @@ def match_pts_to_lines(
         if pg is None:
             continue
         lg = lg.sort_values(["PSDD", "item_num", "line_id"])
+        if len(pg) > len(lg):  # PTS kembar (mis. rebooking): pilih yang Accepted & Active dulu
+            pg = pg.sort_values(["prio", "Issue Date", "PTS"]).head(len(lg))
         pg = pg.sort_values(["PSDD", "Issue Date", "PTS"])
         n = min(len(lg), len(pg))
         clean = len(lg) == len(pg) and pg["PTS"].nunique() == 1
@@ -361,14 +372,14 @@ def match_pts_to_lines(
         return pd.concat([done, hit], ignore_index=True)
 
     first_by_art = (
-        rows.sort_values(["Issue Date", "PTS"]).drop_duplicates(["PO_key", "Art"])[["PO_key", "Art", "PTS"]]
+        rows.sort_values(["prio", "Issue Date", "PTS"]).drop_duplicates(["PO_key", "Art"])[["PO_key", "Art", "PTS"]]
     )
     po_map = (
         booking.assign(PO_key=booking["PO_list_raw"].astype(str).str.split(","))
         .explode("PO_key")
         .assign(PO_key=lambda d: clean_key(d["PO_key"]))
         .query("PO_key != ''")
-        .sort_values(["Issue Date", "PTS"])
+        .sort_values(["prio", "Issue Date", "PTS"])
         .drop_duplicates("PO_key")[["PO_key", "PTS"]]
     )
     exact = amap.copy()
