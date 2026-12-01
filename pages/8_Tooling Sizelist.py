@@ -3,7 +3,19 @@ from utils.auth import require_login
 require_login()
 
 # ==========================================
-# 8_Tooling Sizelist.py — PGD Apps (v14)
+# 8_Tooling Sizelist.py — PGD Apps (v15)
+# CHANGELOG v15:
+#   - NEW: Input "Force New" — daftar Sales Order yang dipaksa jadi
+#     Remark "New" walau tidak memenuhi aturan normal
+#     (Document Date >= NEW_ORDER_DATE, LPD kosong, Working Status == 10).
+#     Hanya Remark yang berubah; CRD/PD/LPD dari file TIDAK diubah.
+#     Karena Remark menentukan suffix _new/_cfm, sheet Sizes,
+#     CRD_Mth_Sizes dan CRDPD_Mth_Sizes otomatis konsisten.
+#   - NEW: Validasi SO yang ada di Cancel DAN Force New sekaligus.
+#   - NEW: Debug & Summary menampilkan jumlah New dari aturan vs dipaksa,
+#     plus peringatan jika SO Force New tidak ada di data.
+#   - CHG: normalize_so() dipindah ke atas; kolom _SO_str dibuat sebelum
+#     Remark.
 # CHANGELOG v14:
 #   - FIX: write_sheet sekarang cek np.isfinite() sebelum write_number.
 #     Sebelumnya hanya cek pd.isna(val), yang TIDAK menangkap nilai
@@ -41,7 +53,21 @@ DATE_COLS = ["Document Date", "LPD", "CRD", "PD"]
 
 # ==========================================
 st.set_page_config(page_title="PGD Apps — Tooling Sizelist", page_icon="📊", layout="wide")
-st.title("📊 PGD Tooling Sizelist — Subtotal Generator (v14)")
+st.title("📊 PGD Tooling Sizelist — Subtotal Generator (v15)")
+
+
+# ================= Helpers (global) =================
+def normalize_so(val) -> str:
+    """Normalize SO ke string bersih — handle float artifact '11184283.0' → '11184283'."""
+    s = str(val).strip()
+    return s[:-2] if s.endswith(".0") else s
+
+
+def parse_so_list(text: str) -> list[str]:
+    """Pecah input SO (koma ATAU baris baru), bersihkan, dan buang duplikat (urutan dijaga)."""
+    items = [normalize_so(s) for s in re.split(r"[,\n\r]+", text) if s.strip()]
+    return list(dict.fromkeys(items))
+
 
 # ================= Upload & Input =================
 uploaded = st.file_uploader("📤 Upload file Excel (SAP/In-house Sizelist)", type=["xlsx", "xls"])
@@ -101,6 +127,14 @@ cancel_sos_input = st.text_area(
     placeholder="contoh:\n11184283\n11185888\n11327194\natau: 11184283, 11185888, 11327194"
 )
 
+# ✅ NEW v15: paksa SO tertentu jadi "New" walau tidak sesuai aturan
+force_new_input = st.text_area(
+    "Daftar Sales Order yang dipaksa jadi NEW (pisahkan dengan koma ATAU baris baru):",
+    placeholder="contoh:\n11190001\n11190002\natau: 11190001, 11190002",
+    help="SO di daftar ini akan selalu diberi Remark 'New', meskipun Document Date / "
+         "LPD / Working Status tidak memenuhi aturan. CRD, PD, dan LPD tetap dari file."
+)
+
 if not st.button("🚀 Execute Generate"):
     st.stop()
 
@@ -110,13 +144,18 @@ if not new_order_date:
 
 NEW_ORDER_DATE = pd.to_datetime(new_order_date)
 
-# ✅ FIX: Split koma DAN newline — support paste multi-baris
-cancel_sos: list[str] = [s.strip() for s in re.split(r'[,\n\r]+', cancel_sos_input) if s.strip()]
+# Split koma DAN newline — support paste multi-baris
+cancel_sos: list[str] = parse_so_list(cancel_sos_input)
+force_new_sos: list[str] = parse_so_list(force_new_input)  # ✅ NEW v15
+cancel_set = set(cancel_sos)
+force_new_set = set(force_new_sos)
 
-def normalize_so(val) -> str:
-    """Normalize SO ke string bersih — handle float artifact '11184283.0' → '11184283'."""
-    s = str(val).strip()
-    return s[:-2] if s.endswith(".0") else s
+# ✅ NEW v15: SO tidak boleh ada di Cancel dan Force New sekaligus
+overlap = cancel_set & force_new_set
+if overlap:
+    st.error(f"❌ SO ada di daftar Cancel DAN Force New sekaligus: {', '.join(sorted(overlap))}. "
+             f"Hapus dari salah satu daftar lalu jalankan ulang.")
+    st.stop()
 
 st.success(f"✅ NEW_ORDER_DATE: **{NEW_ORDER_DATE.strftime('%Y-%m-%d')}**")
 if cancel_sos:
@@ -124,20 +163,23 @@ if cancel_sos:
 else:
     st.info("ℹ️ Tidak ada SO Cancel yang dimasukkan.")
 
+if force_new_sos:
+    st.warning(f"🔴 SO yang dipaksa jadi New ({len(force_new_sos)} SO): {', '.join(force_new_sos)}")
+else:
+    st.info("ℹ️ Tidak ada SO Force New yang dimasukkan.")
+
 # ================= Normalisasi Tanggal =================
 for col in DATE_COLS:
     if col in df.columns:
         df[col] = pd.to_datetime(df[col], errors="coerce")
 
 # ================= Normalisasi Kolom Numerik (Order Quantity & UK_*) =================
-# ✅ NEW v14: paksa Order Quantity & semua kolom UK_* jadi numerik bersih.
 # String/simbol aneh (mis. "#DIV/0!", teks, dsb.) akan berubah jadi NaN
 # lewat errors="coerce", lalu di-isi 0. Ini mencegah nilai non-numerik
 # ikut ke perhitungan sum() di make_subtotal() dan berujung jadi inf.
 size_cols_raw = [c for c in df.columns if re.match(r'(?i)^UK_', str(c))]
 numeric_candidates = ["Order Quantity"] + size_cols_raw
 for col in numeric_candidates:
-    before_nonnull = df[col].notna().sum()
     df[col] = pd.to_numeric(df[col], errors="coerce")
     # tandai apakah ada nilai non-finite (inf/-inf) sebelum di-fillna
     non_finite_mask = ~np.isfinite(df[col].fillna(0))
@@ -145,6 +187,10 @@ for col in numeric_candidates:
         st.warning(f"⚠️ Kolom '{col}': {non_finite_mask.sum()} nilai tidak wajar (inf/-inf) ditemukan & dinolkan.")
         df.loc[non_finite_mask, col] = 0
     df[col] = df[col].fillna(0)
+
+# Normalisasi kolom SO di dataframe agar cocok saat compare
+# (✅ v15: dibuat lebih awal karena dipakai untuk Force New)
+df["_SO_str"] = df["Sales Order"].apply(normalize_so)
 
 # ================= DEBUG 2 =================
 with st.expander("🔍 DEBUG 2: Kondisi Sebelum Remark Dibuat", expanded=True):
@@ -160,7 +206,8 @@ with st.expander("🔍 DEBUG 2: Kondisi Sebelum Remark Dibuat", expanded=True):
     st.write(f"- Cond 1 (Doc Date >= NEW): **{cond1.sum()}** rows")
     st.write(f"- Cond 2 (LPD null): **{cond2.sum()}** rows")
     st.write(f"- Cond 3 (WS == {WS_NEW_VALUE}): **{cond3.sum()}** rows")
-    st.write(f"- **Akan jadi 'New': {(cond1 & cond2 & cond3).sum()} rows**")
+    st.write(f"- **Akan jadi 'New' dari aturan: {(cond1 & cond2 & cond3).sum()} rows**")
+    st.write(f"- **Force New (manual): {df['_SO_str'].isin(force_new_set).sum()} rows**")
 
     debug_df = pd.DataFrame({
         "Sales Order": df["Sales Order"],
@@ -179,21 +226,31 @@ if "Remark" in df.columns:
     df.drop(columns=["Remark"], inplace=True)
 
 ws_numeric = pd.to_numeric(df["Working Status"], errors="coerce").fillna(-1)
-remark_values = np.where(
+rule_new = (
     (df["Document Date"] >= NEW_ORDER_DATE)
     & (df["LPD"].isna())
-    & (ws_numeric == WS_NEW_VALUE),
-    "New", "cfm"
+    & (ws_numeric == WS_NEW_VALUE)
 )
+# ✅ NEW v15: SO yang dipaksa New (mengabaikan aturan di atas)
+forced_new = df["_SO_str"].isin(force_new_set)
+
+remark_values = np.where(rule_new | forced_new, "New", "cfm")
 ins_pos = df.columns.get_loc("Document Date") + 1
 df.insert(ins_pos, "Remark", remark_values)
 
 with st.expander("🔍 DEBUG 3: Hasil Remark", expanded=True):
     st.write("**Distribusi Remark:**")
     st.write(pd.Series(remark_values).value_counts())
+    st.write(f"- New dari aturan: **{int(rule_new.sum())}** rows")
+    st.write(f"- New karena dipaksa (tidak memenuhi aturan): **{int((forced_new & ~rule_new).sum())}** rows")
+    not_found = sorted(force_new_set - set(df["_SO_str"]))
+    if not_found:
+        st.warning(f"⚠️ SO Force New tidak ditemukan di data (setelah filter Article): {', '.join(not_found)}")
     st.dataframe(df[["Sales Order", "Document Date", "LPD", "Working Status", "Remark"]].head(20))
 
 # ================= Isi LPD Kosong =================
+# Catatan: Remark sudah ditetapkan di atas, jadi pengisian LPD tidak
+# mengubah status New/cfm. LPD yang sudah terisi di file tidak diubah.
 if {"CRD", "PD", "LPD"}.issubset(df.columns):
     mask_lpd_null = df["LPD"].isna()
     row_min = pd.concat([df["CRD"], df["PD"]], axis=1).min(axis=1, skipna=True)
@@ -238,10 +295,6 @@ if "LPD" in df.columns:
 # ================= Subtotal Builder =================
 size_cols  = [c for c in df.columns if re.match(r'(?i)^UK_', str(c))]
 order_cols = ["Order Quantity"] + size_cols
-cancel_set = set(cancel_sos)  # user input sudah string bersih
-
-# Normalisasi kolom SO di dataframe agar cocok saat compare
-df["_SO_str"] = df["Sales Order"].apply(normalize_so)
 
 def make_subtotal(df: pd.DataFrame, group_cols) -> tuple[pd.DataFrame, list[str]]:
     """
@@ -277,17 +330,12 @@ def make_subtotal(df: pd.DataFrame, group_cols) -> tuple[pd.DataFrame, list[str]
     out = pd.DataFrame(pieces)
     return out, color_tags
 
-# ✅ FIX v13: "Sizes" sekarang group by Document Date + Remark
-# (dulu hanya "Document Date", sehingga baris New & cfm di tanggal
-# yang sama bisa tercampur dan hasilnya beda dari CRD_Mth/CRDPD_Mth).
+# "Sizes" group by Document Date + Remark (v13)
 sizes_df,  color_sizes  = make_subtotal(df, ["Document Date", "Remark"])
 crd_df,    color_crd    = make_subtotal(df, "CRD_Mth")
 crdpd_df,  color_crdpd  = make_subtotal(df, "CRDPD_Mth")
 
 # ================= DEBUG 4: Cari nilai inf/-inf sebelum export =================
-# ✅ NEW v14: jalan sebelum build_excel(), supaya kalau ada nilai
-# non-finite yang lolos dari normalisasi di atas, kelihatan persis
-# di sheet/baris/kolom mana sebelum bikin app crash.
 def find_bad_values(data: pd.DataFrame, label: str):
     bad_rows = []
     for col in data.columns:
@@ -370,9 +418,7 @@ def build_excel() -> bytes:
                         ws.write_datetime(i + 1, j, pd.to_datetime(val), fmt_date(c))
                     elif isinstance(val, (int, float, np.number)) and not isinstance(val, bool):
                         fval = float(val)
-                        # ✅ FIX v14: xlsxwriter menolak inf/-inf ("Number is
-                        # NaN or Inf which is not supported"). pd.isna() di
-                        # atas TIDAK menangkap inf, jadi harus dicek terpisah.
+                        # xlsxwriter menolak inf/-inf; pd.isna() tidak menangkapnya.
                         if np.isfinite(fval):
                             ws.write_number(i + 1, j, fval, fmt_num(c))
                         else:
@@ -396,9 +442,10 @@ def build_excel() -> bytes:
         total_so     = df["Sales Order"].nunique() if "Sales Order" in df else 0
         total_new    = (df["Remark"].str.lower() == "new").sum()
         total_cancel = df["_SO_str"].isin(cancel_set).sum()
+        total_forced = int((forced_new & ~rule_new).sum())  # ✅ NEW v15
         summary = pd.DataFrame({
-            "Metric": ["Total SO", "Total New", "Total Cancel"],
-            "Value":  [total_so, int(total_new), int(total_cancel)]
+            "Metric": ["Total SO", "Total New", "Total Cancel", "New (Forced)"],
+            "Value":  [total_so, int(total_new), int(total_cancel), total_forced]
         })
         summary.to_excel(writer, sheet_name="Summary", index=False)
         ws_sum = writer.sheets["Summary"]
@@ -412,7 +459,7 @@ excel_bytes = build_excel()
 st.download_button(
     "⬇️ Download Excel",
     data=excel_bytes,
-    file_name="Tooling_Sizelist_v14.xlsx",
+    file_name="Tooling_Sizelist_v15.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 )
 
