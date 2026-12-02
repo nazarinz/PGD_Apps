@@ -60,6 +60,10 @@ M_CHECK = "MATCHED - CHECK"   # kunci kembar beda PTS / jumlah baris tidak sama 
 M_NOT_BOOKED = "NOT BOOKED"                # baris FlexView_PTS yang cocok tidak punya PTS (belum diplan/booking)
 M_NO_ROW = "NO ROW IN FLEXVIEW_PTS"       # PO ada di FlexView_PTS tapi baris ini tidak ditemukan -> dianggap belum booking
 M_PTS_UNKNOWN = "PTS NOT IN BOOKING FILE" # PTS ada di FlexView_PTS tapi tidak ada di FlexView_PGDVendorBooking
+M_SPLIT = "SPLIT PTS"                      # 1 line dipecah ke beberapa PTS, qty per PTS dari Total Line Quantity booking
+M_SPLIT_EST = "SPLIT PTS (QTY ESTIMASI)"   # idem, tapi ada PTS multi-PO sehingga qty-nya diperkirakan (sisa dibagi rata)
+M_SPLIT_REST = "SPLIT PTS - SISA BELUM BOOKING"  # qty line yang tidak tertampung di PTS manapun
+SCI_RE = r"\d+(\.\d+)?[eE][+-]?\d+"        # PTS berformat ilmiah (presisi hilang)
 # status per PTS (sheet PTS Match)
 R_OK = "OK"
 R_CHECK = "CHECK"
@@ -112,6 +116,7 @@ COMPUTED_COLS = [
     "LSP",
     "Mode",          # tambahan dari FlexView
     "Match Status",  # tambahan: status matching PTS -> ZRSD013
+    "Line Qty ZRSD013",  # tambahan: qty line asli (Quanity = bagian per PTS bila line dipecah)
 ]
 KPI_ONTIME = "ONTIME"
 
@@ -340,14 +345,24 @@ def prepare_pts_rows(
             else pd.NaT,
         }
     )
-    dead = rows["PTS"].isin(dead_pts)
-    if PTSF_STATUS in src.columns:
-        dead |= _dead_status(src[PTSF_STATUS], cfg)
+    dead_row = _dead_status(src[PTSF_STATUS], cfg) if PTSF_STATUS in src.columns else pd.Series(False, index=src.index)
     rows = rows[rows["PO_key"] != ""].copy()
-    unplanned = (rows["PTS"] == "") | dead.reindex(rows.index)
-    rows.loc[unplanned, "PTS"] = ""
+    dead_row = dead_row.reindex(rows.index).fillna(False)
 
-    rows = rows.merge(booking[["PTS", "Issue Date", "prio"]], on="PTS", how="left")
+    # satu line bisa dipecah ke beberapa PTS: "617462465373, 619463736425" -> daftar PTS
+    def pts_elements(text: str) -> list[str]:
+        els = [e.strip() for e in str(text).split(",")]
+        els = [e for e in els if e and not re.fullmatch(SCI_RE, e)]
+        return [] if all(e in dead_pts for e in els) else els   # PTS Canceled tetap dicatat sbg bagian tak terbooking
+
+    rows["pts_list"] = [[] if d else pts_elements(t) for t, d in zip(rows["PTS"], dead_row)]
+    rows["PTS"] = rows["pts_list"].map(", ".join)   # kosong = belum booking / Canceled
+
+    # Issue Date & prioritas baris = yang terbaik dari PTS-nya
+    ex = rows["pts_list"].explode().dropna().rename("el").rename_axis("rid").reset_index()
+    ex = ex.merge(booking[["PTS", "Issue Date", "prio"]], left_on="el", right_on="PTS", how="left")
+    agg = ex.groupby("rid").agg(**{"Issue Date": ("Issue Date", "min"), "prio": ("prio", "min")})
+    rows = rows.drop(columns=["pts_list"]).join(agg)
     # prioritas pemilihan: 0-2 dari booking, 2 = PTS tidak ada di file booking, 3 = belum ada PTS
     rows["prio"] = rows["prio"].fillna(2).astype(int)
     rows.loc[rows["PTS"] == "", "prio"] = 3
@@ -360,6 +375,72 @@ def prepare_pts_rows(
     rows = rows.reset_index(drop=True)
     rows.insert(0, "row_id", np.arange(len(rows)))
     return rows
+
+
+def booking_info(booking: pd.DataFrame) -> dict[str, tuple[float, set[str]]]:
+    """PTS -> (Total Line Quantity, himpunan PO di PTS itu)."""
+    info = {}
+    for pts, tlq, pos in zip(booking["PTS"], booking["TLQ"], booking["PO_list_raw"]):
+        po_set = {clean_key(pd.Series([p])).iloc[0] for p in str(pos).split(",")} - {""}
+        info[pts] = (tlq, po_set)
+    return info
+
+
+def allocate_split(
+    po_key: str,
+    qty: int,
+    elements: list[str],
+    info: dict[str, tuple[float, set[str]]],
+    dead: set[str],
+) -> tuple[list[tuple[str, int, bool]], int]:
+    """Bagi qty satu line ke beberapa PTS.
+
+    PTS yang hanya berisi PO ini: bagiannya = Total Line Quantity booking (maks. sisa qty).
+    PTS multi-PO (bagiannya tidak diketahui): sisa qty dibagi rata. Return (bagian, qty tak tertampung).
+    """
+    remaining, parts = int(qty), []
+    for el in elements:
+        tlq, pos = info.get(el, (np.nan, set()))
+        if el in dead:   # PTS Canceled/Rejected: bagiannya tidak terbooking, ikut dibagi dari sisa
+            parts.append([el, None, False])
+        elif pos == {po_key} and pd.notna(tlq):
+            take = int(min(tlq, remaining))
+            parts.append([el, take, False])
+            remaining -= take
+        else:
+            parts.append([el, None, True])
+    unknown = [p for p in parts if p[1] is None]
+    if unknown:
+        share, extra = divmod(remaining, len(unknown))
+        for i, p in enumerate(unknown):
+            p[1] = share + (1 if i < extra else 0)
+        remaining = 0
+    return [(el, q, est) for el, q, est in parts], remaining
+
+
+def expand_split(
+    amap: pd.DataFrame, lines: pd.DataFrame, info: dict[str, tuple[float, set[str]]], dead: set[str]
+) -> pd.DataFrame:
+    """Pecah baris yang PTS-nya lebih dari satu menjadi satu baris per PTS (kolom Alloc = qty bagian itu)."""
+    qty = lines.set_index("line_id")["Qty"]
+    po = lines.set_index("line_id")["PO_key"]
+    out = []
+    for lid, pts, status in zip(amap["line_id"], amap["PTS"], amap["Match Status"]):
+        if not isinstance(pts, str) or "," not in pts:
+            out.append((lid, pts, status, int(qty[lid])))
+            continue
+        parts, rest = allocate_split(po[lid], int(qty[lid]), [e.strip() for e in pts.split(",")], info, dead)
+        split_status = M_SPLIT_EST if any(p[2] for p in parts) else M_SPLIT
+        for el, q, _ in parts:
+            if q <= 0:
+                continue
+            if el in dead:
+                out.append((lid, "", M_SPLIT_REST, q))
+            else:
+                out.append((lid, el, split_status, q))
+        if rest > 0:
+            out.append((lid, "", M_SPLIT_REST, rest))
+    return pd.DataFrame(out, columns=["line_id", "PTS", "Match Status", "Alloc"])
 
 
 def pair_stage(
@@ -398,7 +479,7 @@ def pair_stage(
 
 
 def match_pts_to_lines(
-    lines: pd.DataFrame, rows: pd.DataFrame, booking: pd.DataFrame
+    lines: pd.DataFrame, rows: pd.DataFrame, booking: pd.DataFrame, dead_pts: set[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Cocokkan baris ZRSD013 ke PTS. Kunci: PO + Article + PSDD + PODD + Qty, lalu berangsur longgar.
 
@@ -441,7 +522,8 @@ def match_pts_to_lines(
     left_rows = left_rows[~left_rows["row_id"].isin(u2)]
     a3, _ = pair_stage(todo, left_rows, ["PO_key", "Art", "Qty"], M_QTY_ONLY, M_QTY_ONLY)
     amap = pd.DataFrame(a1 + a2 + a3, columns=["line_id", "PTS", "Match Status"])
-    exact = amap.copy()   # laporan per PTS hanya dari pasangan baris-ke-baris
+    info = booking_info(booking)
+    exact = expand_split(amap, lines, info, dead_pts)   # laporan per PTS hanya dari pasangan baris-ke-baris
 
     # PO yang ada di FlexView_PTS tapi barisnya tidak ketemu: dianggap belum booking (tidak ditebak)
     covered = set(rows["PO_key"])
@@ -480,20 +562,27 @@ def match_pts_to_lines(
     po_best = po_all.sort_values(["prio", "Issue Date", "PTS"]).drop_duplicates("PO_key")[["PO_key", "PTS"]]
     amap = add_fallback(amap, po_best, ["PO_key"], M_PO_ONLY)
 
+    amap = expand_split(amap, lines, info, dead_pts)   # line dengan >1 PTS -> satu baris per PTS
     # baris yang cocok dengan baris tanpa PTS = belum booking
     blank = amap["PTS"] == ""
-    amap.loc[blank & (amap["Match Status"] != M_NO_ROW), "Match Status"] = M_NOT_BOOKED
+    amap.loc[blank & ~amap["Match Status"].isin([M_NO_ROW, M_SPLIT_REST]), "Match Status"] = M_NOT_BOOKED
     amap["PTS"] = amap["PTS"].where(~blank, np.nan)
     line_map = amap.merge(booking[BOOKING_COLS], on="PTS", how="left")
 
     # laporan per PTS
-    src = rows.groupby("PTS").agg(PTS_Lines=("Qty", "size"), PTS_Qty=("Qty", "sum"))
-    qty = lines.set_index("line_id")["Qty"]
-    exact = exact.assign(Qty=exact["line_id"].map(qty))
+    rows_exp = []
+    for po_key, pts, q in zip(rows["PO_key"], rows["PTS"], rows["Qty"]):
+        if "," in pts:
+            parts, _ = allocate_split(po_key, int(q), [e.strip() for e in pts.split(",")], info, dead_pts)
+            rows_exp += [(el, qq) for el, qq, _ in parts if el not in dead_pts]
+        else:
+            rows_exp.append((pts, int(q)))
+    rows_exp = pd.DataFrame(rows_exp, columns=["PTS", "Qty"])
+    src = rows_exp.groupby("PTS").agg(PTS_Lines=("Qty", "size"), PTS_Qty=("Qty", "sum"))
     got = exact.groupby("PTS").agg(
         Matched_Lines=("line_id", "size"),
-        Matched_Qty=("Qty", "sum"),
-        has_check=("Match Status", lambda x: (x != M_MATCHED).any()),
+        Matched_Qty=("Alloc", "sum"),
+        has_check=("Match Status", lambda x: (~x.isin([M_MATCHED, M_SPLIT])).any()),
     )
     report = (
         booking[BOOKING_COLS + ["TLQ"]].set_index("PTS")
@@ -576,7 +665,7 @@ def read_pts_compact(file, dedupe: bool = True) -> tuple[pd.DataFrame, dict]:
         rows_in += len(chunk)
         qty_in += float(pd.to_numeric(chunk[PTSF_QTY], errors="coerce").fillna(0).sum())
         # PTS berformat ilmiah (6.15005E+11) = file pernah dibuka/disimpan Excel, presisi hilang -> tidak bisa dipakai
-        sci = chunk[PTSF_PTS].astype(str).str.strip().str.fullmatch(r"\d+(\.\d+)?[eE][+-]?\d+").fillna(False)
+        sci = chunk[PTSF_PTS].astype(str).str.strip().str.fullmatch(SCI_RE).fillna(False)
         rows_sci += int(sci.sum())
         parts.append(aggregate_pts(chunk[~sci], dedupe))
     if not parts:
@@ -654,6 +743,8 @@ def build_kpi(
     cfg: KpiConfig,
 ) -> pd.DataFrame:
     df = lines.merge(line_map, on="line_id", how="left")
+    df["Line Qty ZRSD013"] = df["Qty"]
+    df["Qty"] = df["Alloc"].fillna(df["Qty"]).astype(int)   # line yang dipecah: qty bagian per PTS
     df = df.merge(
         ex.rename(columns={"Ex-Plan": "Ex-Plan SO", "Plan LSP": "Plan LSP SO"}),
         on="SO_key",
@@ -686,8 +777,9 @@ def build_kpi(
     )
 
     # semua kolom asli ZRSD013 (urutan asli) + kolom hasil hitung
-    assert len(df) == len(raw) and (df["line_id"].to_numpy() == raw.index.to_numpy()).all()
-    return pd.concat([raw, df[COMPUTED_COLS].reset_index(drop=True)], axis=1)
+    raw_part = raw.loc[df["line_id"].to_numpy()].reset_index(drop=True)
+    raw_part[ZR_QTY] = df["Qty"].to_numpy()
+    return pd.concat([raw_part, df[COMPUTED_COLS].reset_index(drop=True)], axis=1)
 
 
 def daily_kpi(df: pd.DataFrame, today: pd.Timestamp) -> pd.DataFrame:
@@ -904,7 +996,7 @@ def run_pipeline(
     ex = prepare_plan(plan, lines)
     booking, dead_pts = prepare_flexview(fv, cfg)
     pts_rows = prepare_pts_rows(pts_src, booking, dead_pts, cfg)
-    line_map, report = match_pts_to_lines(lines, pts_rows, booking)
+    line_map, report = match_pts_to_lines(lines, pts_rows, booking, dead_pts)
     return build_kpi(lines, raw, ex, line_map, cfg), report
 
 
