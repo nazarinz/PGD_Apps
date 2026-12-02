@@ -54,11 +54,12 @@ REMARK_UNKNOWN = "Unknown"
 M_MATCHED = "MATCHED"
 M_PO_ART_DATE = "PO+ART+DATE ONLY"        # PO + artikel + PSDD + PODD cocok, qty beda (mis. line dipecah)
 M_QTY_ONLY = "QTY ONLY (TANGGAL BEDA)"   # PO + artikel + qty cocok, PSDD/PODD berbeda
-M_PO_ART = "PO+ARTICLE ONLY"             # PO + artikel cocok, tanggal dan qty beda
 M_PO_EF = "PO ONLY (EX-FACTORY)"         # PO tercantum di FlexView_PGDVendorBooking, dipilih lewat Ex-Factory Date ~ PODD
 M_PO_ONLY = "PO ONLY"                # PO tercantum di FlexView_PGDVendorBooking tanpa pembeda
 M_CHECK = "MATCHED - CHECK"   # kunci kembar beda PTS / jumlah baris tidak sama -> pasangan dipilih by urutan PSDD
-M_NOT_BOOKED = "NOT BOOKED"
+M_NOT_BOOKED = "NOT BOOKED"                # baris FlexView_PTS yang cocok tidak punya PTS (belum diplan/booking)
+M_NO_ROW = "NO ROW IN FLEXVIEW_PTS"       # PO ada di FlexView_PTS tapi baris ini tidak ditemukan -> dianggap belum booking
+M_PTS_UNKNOWN = "PTS NOT IN BOOKING FILE" # PTS ada di FlexView_PTS tapi tidak ada di FlexView_PGDVendorBooking
 # status per PTS (sheet PTS Match)
 R_OK = "OK"
 R_CHECK = "CHECK"
@@ -271,8 +272,8 @@ def _dead_status(status: pd.Series, cfg: KpiConfig) -> pd.Series:
     return status.astype(str).str.strip().str.lower().isin(dead)
 
 
-def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
-    """Data booking per PTS: Issue Date, ECRD, status, LSP, Mode."""
+def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> tuple[pd.DataFrame, set[str]]:
+    """Data booking per PTS (Issue Date, ECRD, status, LSP, Mode) + himpunan PTS yang Canceled/excluded."""
     require_columns(fv, FV_REQUIRED, "FlexView_PGDVendorBooking")
 
     fv = fv.rename(columns=FV_RENAME).copy()
@@ -282,6 +283,7 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
 
     dead = _dead_status(fv["PTS Status"], cfg)
     log.info("FlexView_PGDVendorBooking: %d baris Canceled/excluded dibuang", int(dead.sum()))
+    dead_pts = set(clean_text(fv.loc[dead, "PTS"]))
     fv = fv[~dead].copy()
 
     fv["PTS"] = clean_text(fv["PTS"])
@@ -308,14 +310,20 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> pd.DataFrame:
     fv["prio"] = np.select([accepted & active, active], [0, 1], default=2)
 
     pts = fv.drop_duplicates("PTS", keep="last")[BOOKING_COLS + ["prio", "EF", "TLQ", "PO_list_raw"]]
+    # PTS yang punya versi aktif tidak dianggap dead
+    dead_pts -= set(pts["PTS"])
     log.info("FlexView_PGDVendorBooking: %d PTS", len(pts))
-    return pts.reset_index(drop=True)
+    return pts.reset_index(drop=True), dead_pts
 
 
 def prepare_pts_rows(
-    src: pd.DataFrame, booking: pd.DataFrame, cfg: KpiConfig
+    src: pd.DataFrame, booking: pd.DataFrame, dead_pts: set[str], cfg: KpiConfig
 ) -> pd.DataFrame:
-    """Baris FlexView_PTS (sudah dijumlah): 1 baris = 1 line PO + artikel di dalam sebuah PTS."""
+    """Baris FlexView_PTS (sudah dijumlah): 1 baris = 1 line PO + artikel + tanggal.
+
+    FlexView_PTS adalah daftar lengkap line PO beserta PTS-nya. Baris yang PTS-nya kosong, atau PTS-nya
+    Canceled/Rejected, tetap disimpan dengan PTS = '' : artinya line itu SAAT INI belum ter-booking.
+    """
     require_columns(src, PTSF_REQUIRED, "FlexView_PTS")
 
     rows = pd.DataFrame(
@@ -332,17 +340,23 @@ def prepare_pts_rows(
             else pd.NaT,
         }
     )
-    dead = (
-        _dead_status(src[PTSF_STATUS], cfg)
-        if PTSF_STATUS in src.columns
-        else pd.Series(False, index=src.index)
-    )
-    rows = rows[(rows["PO_key"] != "") & (rows["PTS"] != "") & ~dead]
+    dead = rows["PTS"].isin(dead_pts)
+    if PTSF_STATUS in src.columns:
+        dead |= _dead_status(src[PTSF_STATUS], cfg)
+    rows = rows[rows["PO_key"] != ""].copy()
+    unplanned = (rows["PTS"] == "") | dead.reindex(rows.index)
+    rows.loc[unplanned, "PTS"] = ""
 
-    # hanya PTS yang valid di FlexView_PGDVendorBooking (Canceled/Rejected sudah dibuang di sana)
-    before = len(rows)
-    rows = rows.merge(booking[["PTS", "Issue Date", "prio"]], on="PTS", how="inner")
-    log.info("FlexView_PTS: %d baris, %d dibuang (PTS tidak valid di booking)", before, before - len(rows))
+    rows = rows.merge(booking[["PTS", "Issue Date", "prio"]], on="PTS", how="left")
+    # prioritas pemilihan: 0-2 dari booking, 2 = PTS tidak ada di file booking, 3 = belum ada PTS
+    rows["prio"] = rows["prio"].fillna(2).astype(int)
+    rows.loc[rows["PTS"] == "", "prio"] = 3
+    log.info(
+        "FlexView_PTS: %d baris, %d belum ada PTS/Canceled, %d PTS tidak ada di booking",
+        len(rows),
+        int((rows["PTS"] == "").sum()),
+        int(((rows["PTS"] != "") & rows["Issue Date"].isna()).sum()),
+    )
     rows = rows.reset_index(drop=True)
     rows.insert(0, "row_id", np.arange(len(rows)))
     return rows
@@ -394,9 +408,11 @@ def match_pts_to_lines(
       1. PO+Article+PSDD+PODD+Qty -> MATCHED (satu PTS & jumlah sama) / MATCHED - CHECK
       2. PO+Article+PSDD+PODD     -> PO+ART+DATE ONLY      (qty beda, mis. line dipecah)
       3. PO+Article+Qty           -> QTY ONLY (TANGGAL BEDA)
-      4. PO+Article               -> PO+ARTICLE ONLY
-      5. PO di Po Number(s) booking, PTS dengan Ex-Factory Date terdekat <= PODD -> PO ONLY (EX-FACTORY)
-      6. PO di Po Number(s) booking tanpa pembeda -> PO ONLY
+    Baris FlexView_PTS tanpa PTS (belum diplan) / PTS Canceled ikut dipasangkan: hasilnya NOT BOOKED.
+    PO yang ada di FlexView_PTS tetapi barisnya tidak ketemu -> NO ROW IN FLEXVIEW_PTS (dianggap belum booking).
+    Cadangan hanya untuk PO yang sama sekali tidak ada di FlexView_PTS (mis. periode tarikan tidak mencakup):
+      4. PO di Po Number(s) booking, PTS dengan Ex-Factory Date terdekat <= PODD -> PO ONLY (EX-FACTORY)
+      5. PO di Po Number(s) booking tanpa pembeda -> PO ONLY
     Bila PO ada di >1 PTS: dipilih Accepted & Is Active = Y, lalu Issue Date paling awal.
     """
     lines = lines.assign(item_num=pd.to_numeric(lines["Item"], errors="coerce"))
@@ -427,18 +443,20 @@ def match_pts_to_lines(
     amap = pd.DataFrame(a1 + a2 + a3, columns=["line_id", "PTS", "Match Status"])
     exact = amap.copy()   # laporan per PTS hanya dari pasangan baris-ke-baris
 
-    best_first = rows.sort_values(["prio", "Issue Date", "PTS"])
+    # PO yang ada di FlexView_PTS tapi barisnya tidak ketemu: dianggap belum booking (tidak ditebak)
+    covered = set(rows["PO_key"])
+    no_row = lines[lines["PO_key"].isin(covered) & ~lines["line_id"].isin(amap["line_id"])]
+    amap = pd.concat(
+        [amap, pd.DataFrame({"line_id": no_row["line_id"], "PTS": "", "Match Status": M_NO_ROW})],
+        ignore_index=True,
+    )
 
     def add_fallback(done: pd.DataFrame, cand: pd.DataFrame, on: list[str], status: str) -> pd.DataFrame:
         left = lines.loc[~lines["line_id"].isin(done["line_id"]), ["line_id"] + on]
         hit = left.merge(cand, on=on, how="inner")[["line_id", "PTS"]].assign(**{"Match Status": status})
         return pd.concat([done, hit], ignore_index=True)
 
-    # tahap 4: PO+Article saja
-    amap = add_fallback(amap, best_first.drop_duplicates(["PO_key", "Art"])[["PO_key", "Art", "PTS"]],
-                        ["PO_key", "Art"], M_PO_ART)
-
-    # tahap 5-6: daftar PO di FlexView_PGDVendorBooking
+    # tahap 4-5: PO yang tidak ada di FlexView_PTS -> daftar PO di FlexView_PGDVendorBooking
     po_all = (
         booking.assign(PO_key=booking["PO_list_raw"].astype(str).str.split(","))
         .explode("PO_key")
@@ -462,6 +480,10 @@ def match_pts_to_lines(
     po_best = po_all.sort_values(["prio", "Issue Date", "PTS"]).drop_duplicates("PO_key")[["PO_key", "PTS"]]
     amap = add_fallback(amap, po_best, ["PO_key"], M_PO_ONLY)
 
+    # baris yang cocok dengan baris tanpa PTS = belum booking
+    blank = amap["PTS"] == ""
+    amap.loc[blank & (amap["Match Status"] != M_NO_ROW), "Match Status"] = M_NOT_BOOKED
+    amap["PTS"] = amap["PTS"].where(~blank, np.nan)
     line_map = amap.merge(booking[BOOKING_COLS], on="PTS", how="left")
 
     # laporan per PTS
@@ -644,6 +666,7 @@ def build_kpi(
     df["LSP"] = df["LSP"].fillna(df["Plan LSP SO"])
     df["LSP Remark"] = classify_lsp(df["LSP"], cfg.keys_3pl)
     df["Match Status"] = df["Match Status"].fillna(M_NOT_BOOKED)
+    df.loc[df["PTS"].notna() & df["Issue Date"].isna(), "Match Status"] = M_PTS_UNKNOWN
 
     # Max Booking = (ECRD -> Ex-Plan) - lead days
     ref_date = df["Estimated Cargo Ready Date"].fillna(df["Ex-Plan"])
@@ -879,8 +902,8 @@ def run_pipeline(
 
     lines, raw = prepare_zrsd013(zr)
     ex = prepare_plan(plan, lines)
-    booking = prepare_flexview(fv, cfg)
-    pts_rows = prepare_pts_rows(pts_src, booking, cfg)
+    booking, dead_pts = prepare_flexview(fv, cfg)
+    pts_rows = prepare_pts_rows(pts_src, booking, dead_pts, cfg)
     line_map, report = match_pts_to_lines(lines, pts_rows, booking)
     return build_kpi(lines, raw, ex, line_map, cfg), report
 
