@@ -42,7 +42,7 @@ warnings.filterwarnings("ignore", message="Could not infer format")
 DEFAULT_LEAD_DAYS = 14
 PLAN_DATE_COL = "Ex-Factory"
 DEFAULT_3PL_KEYS = ["maersk", "dsv air & sea", "kuehne"]
-DEFAULT_EXCLUDED_STATUS = ["Rejected"]
+DEFAULT_EXCLUDED_STATUS: list[str] = []   # Canceled selalu dibuang; Rejected tetap dihitung kecuali dipilih di sidebar
 ALWAYS_DROP_STATUS = {"canceled", "cancelled"}  # duplikat -> selalu dibuang
 YEAR_ROLLOVER_DAYS = 180   # koreksi tahun untuk tanggal plan tanpa tahun
 
