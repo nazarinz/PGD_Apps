@@ -98,9 +98,11 @@ PTSF_PODD = "PODD"
 PTSF_KEYS = [PTSF_PO, PTSF_ART, PTSF_PTS, PTSF_STATUS, PTSF_CRD, PTSF_PSDD, PTSF_PODD]
 PTSF_REQUIRED = [PTSF_PO, PTSF_QTY, PTSF_PTS]
 PTSF_WANTED = set(PTSF_KEYS + [PTSF_QTY, PTSF_ITEM])
+UPLOAD_TYPES = ["xlsx", "xlsm", "xlsb", "xls", "csv"]
 SENTINEL_DATE = pd.Timestamp("1900-01-01")  # pengganti tanggal kosong pada kunci matching
 CHUNK_ROWS = 200_000
 ZR_ART, ZR_PSDD, ZR_CRD = "Article No", "PSDD", "CRD"
+ZR_DATE_COLS = {"Document Date", "FPD", "LPD", "CRD", "PSDD", "FCR Date", "PODD", "PD", "PO Date", "Actual PGI", "S&P LPD"}
 
 # kolom hasil hitung, ditaruh setelah semua kolom asli ZRSD013 (urutan sesuai permintaan)
 COMPUTED_COLS = [
@@ -148,17 +150,52 @@ def sniff_csv(file) -> tuple[str, str]:
     return enc, sep
 
 
+def read_excel_any(file, **kwargs) -> pd.DataFrame:
+    """Baca Excel: xlsx, xlsm, xls, dan xlsb (butuh pyxlsb)."""
+    file.seek(0)
+    if getattr(file, "name", "").lower().endswith(".xlsb"):
+        kwargs["engine"] = "pyxlsb"
+    return pd.read_excel(file, **kwargs)
+
+
 def read_table(file, dtype: dict | None = None) -> pd.DataFrame:
-    """Baca xlsx/csv dari file upload, rapikan nama kolom."""
+    """Baca xlsx/xlsb/csv dari file upload, rapikan nama kolom."""
     name = getattr(file, "name", "").lower()
     if name.endswith(".csv"):
         enc, sep = sniff_csv(file)
         df = pd.read_csv(file, dtype=dtype, encoding=enc, sep=sep)
     else:
-        file.seek(0)
-        df = pd.read_excel(file, dtype=dtype)
+        df = read_excel_any(file, dtype=dtype)
     df.columns = [str(c).strip() for c in df.columns]
     return df
+
+
+def read_tables(files, dtype: dict | None, label: str) -> pd.DataFrame:
+    """Satu atau banyak file dengan kolom sejenis -> satu tabel."""
+    files = list(files) if isinstance(files, (list, tuple)) else [files]
+    frames = []
+    for f in files:
+        df = read_table(f, dtype)
+        log.info("%s %s: %d baris", label, getattr(f, "name", "?"), len(df))
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+
+
+def to_date(s: pd.Series) -> pd.Series:
+    """Parse tanggal: teks (m/d/yyyy, yyyy-mm-dd, mm-dd-yy), datetime, atau serial Excel (hasil baca xlsb)."""
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return s
+    num = pd.to_numeric(s, errors="coerce")
+    serial = num.notna() & (num > 20000) & (num < 80000)   # kira-kira tahun 1954-2119
+    out = pd.to_datetime(s.where(~serial), errors="coerce")
+    bad = out.isna() & s.notna() & ~serial   # kolom berformat campuran: parse ulang satu per satu
+    if bad.any():
+        out = out.copy()
+        out[bad] = pd.to_datetime(s[bad], format="mixed", errors="coerce")
+    if serial.any():
+        out = out.copy()
+        out[serial] = pd.Timestamp("1899-12-30") + pd.to_timedelta(num[serial], unit="D")
+    return out.dt.normalize()
 
 
 def require_columns(df: pd.DataFrame, cols: list[str], label: str) -> None:
@@ -207,10 +244,10 @@ def prepare_zrsd013(zr: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
             "SO_key": clean_key(zr[ZR_SO]) if ZR_SO in zr.columns else "",
             "Item": clean_text(zr[ZR_ITEM]) if ZR_ITEM in zr.columns else "",
             "Qty": pd.to_numeric(zr[ZR_QTY], errors="coerce").fillna(0).astype(int),
-            "PODD": pd.to_datetime(zr[ZR_PODD], errors="coerce"),
+            "PODD": to_date(zr[ZR_PODD]),
             "Art": clean_text(zr[ZR_ART]).str.upper() if ZR_ART in zr.columns else "",
-            "PSDD": pd.to_datetime(zr[ZR_PSDD], errors="coerce") if ZR_PSDD in zr.columns else pd.NaT,
-            "CRD": pd.to_datetime(zr[ZR_CRD], errors="coerce") if ZR_CRD in zr.columns else pd.NaT,
+            "PSDD": to_date(zr[ZR_PSDD]) if ZR_PSDD in zr.columns else pd.NaT,
+            "CRD": to_date(zr[ZR_CRD]) if ZR_CRD in zr.columns else pd.NaT,
         }
     )
     keep = (lines["PO_key"] != "").to_numpy()
@@ -218,6 +255,9 @@ def prepare_zrsd013(zr: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     lines.insert(0, "line_id", np.arange(len(lines)))
 
     raw = zr[keep].reset_index(drop=True).copy()
+    for c in ZR_DATE_COLS & set(raw.columns):   # xlsb menyimpan tanggal sebagai angka serial -> kembalikan jadi tanggal
+        if pd.api.types.is_numeric_dtype(raw[c]):
+            raw[c] = to_date(raw[c])
     raw[ZR_QTY] = lines["Qty"]   # qty numerik, kolom lain apa adanya
     log.info("ZRSD013: %d baris, %d PO", len(lines), lines["PO_key"].nunique())
     return lines, raw
@@ -234,7 +274,7 @@ def parse_plan_dates(values: pd.Series, podd: pd.Series) -> pd.Series:
     ).astype(int)
     built = pd.to_datetime(parts, errors="coerce")
 
-    full = pd.to_datetime(values.where(md[0].isna()), errors="coerce")
+    full = to_date(values.where(md[0].isna()))
     result = built.fillna(full)
 
     # koreksi lintas tahun (mis. plan Jan untuk PODD Des)
@@ -286,20 +326,22 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> tuple[pd.DataFrame, se
         fv["Mode"] = pd.NA
         log.warning("FlexView_PGDVendorBooking tidak punya kolom Mode")
 
+    # banyak file / versi: ambil versi terbaru tiap PTS (Modify Date), baru buang yang Canceled/excluded
+    fv["PTS"] = clean_text(fv["PTS"])
+    if "Modify Date" in fv.columns:
+        fv = fv.assign(_mod=to_date(fv["Modify Date"])).sort_values("_mod", kind="stable", na_position="first")
+    fv = fv.drop_duplicates("PTS", keep="last")
     dead = _dead_status(fv["PTS Status"], cfg)
-    log.info("FlexView_PGDVendorBooking: %d baris Canceled/excluded dibuang", int(dead.sum()))
-    dead_pts = set(clean_text(fv.loc[dead, "PTS"]))
+    log.info("FlexView_PGDVendorBooking: %d PTS Canceled/excluded dibuang", int(dead.sum()))
+    dead_pts = set(fv.loc[dead, "PTS"])
     fv = fv[~dead].copy()
 
-    fv["PTS"] = clean_text(fv["PTS"])
-    fv["Issue Date"] = pd.to_datetime(fv["Issue Date"], errors="coerce")
-    fv["Estimated Cargo Ready Date"] = pd.to_datetime(
-        fv["Estimated Cargo Ready Date"], errors="coerce"
-    )
+    fv["Issue Date"] = to_date(fv["Issue Date"])
+    fv["Estimated Cargo Ready Date"] = to_date(fv["Estimated Cargo Ready Date"])
     fv["PO_list_raw"] = fv["Po Number(s)"] if "Po Number(s)" in fv.columns else ""
     # Ex-Factory Date = padanan CRD di file booking (fallback: ECRD)
     ef_src = "Ex-Factory Date" if "Ex-Factory Date" in fv.columns else "Estimated Cargo Ready Date"
-    fv["EF"] = pd.to_datetime(fv[ef_src], errors="coerce")
+    fv["EF"] = to_date(fv[ef_src])
     fv["TLQ"] = (
         pd.to_numeric(fv["Total Line Quantity"], errors="coerce")
         if "Total Line Quantity" in fv.columns
@@ -315,8 +357,6 @@ def prepare_flexview(fv: pd.DataFrame, cfg: KpiConfig) -> tuple[pd.DataFrame, se
     fv["prio"] = np.select([accepted & active, active], [0, 1], default=2)
 
     pts = fv.drop_duplicates("PTS", keep="last")[BOOKING_COLS + ["prio", "EF", "TLQ", "PO_list_raw"]]
-    # PTS yang punya versi aktif tidak dianggap dead
-    dead_pts -= set(pts["PTS"])
     log.info("FlexView_PGDVendorBooking: %d PTS", len(pts))
     return pts.reset_index(drop=True), dead_pts
 
@@ -337,10 +377,10 @@ def prepare_pts_rows(
             "Art": clean_text(src[PTSF_ART]).str.upper() if PTSF_ART in src.columns else "",
             "Qty": pd.to_numeric(src[PTSF_QTY], errors="coerce").fillna(0).round().astype(int),
             "PTS": clean_text(src[PTSF_PTS]),
-            "PSDD": pd.to_datetime(src[PTSF_PSDD], errors="coerce")
+            "PSDD": to_date(src[PTSF_PSDD])
             if PTSF_PSDD in src.columns
             else pd.NaT,
-            "PODD": pd.to_datetime(src[PTSF_PODD], errors="coerce")
+            "PODD": to_date(src[PTSF_PODD])
             if PTSF_PODD in src.columns
             else pd.NaT,
         }
@@ -835,8 +875,7 @@ def read_pts_compact(file, dedupe: bool = True) -> tuple[pd.DataFrame, dict]:
             file, sep=sep, encoding=enc, dtype=str, usecols=wanted, chunksize=CHUNK_ROWS
         )
     else:
-        file.seek(0)
-        chunks = [pd.read_excel(file, dtype=str, usecols=wanted)]
+        chunks = [read_excel_any(file, dtype=str, usecols=wanted)]
 
     parts, rows_in, qty_in, rows_sci = [], 0, 0.0, 0
     for chunk in chunks:
@@ -1062,7 +1101,7 @@ def _cell_fmt(cell) -> dict:
 
 def extract_zr_style(file) -> ZrStyle | None:
     """Baca format file ZRSD013 asli. None bila csv / gagal dibaca."""
-    if getattr(file, "name", "").lower().endswith(".csv"):
+    if getattr(file, "name", "").lower().endswith((".csv", ".xlsb")):
         return None
     try:
         from openpyxl import load_workbook
@@ -1167,11 +1206,11 @@ def to_excel_bytes(
 
 
 def run_pipeline(
-    zr_file, plan_file, fv_file, pts_files, cfg: KpiConfig
+    zr_file, plan_files, fv_files, pts_files, cfg: KpiConfig
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     zr = read_table(zr_file, dtype={ZR_PO: str, ZR_SO: str, ZR_ITEM: str})
-    plan = read_table(plan_file, dtype={PLAN_SO: str})
-    fv = read_table(fv_file, dtype=str)
+    plan = read_tables(plan_files, {PLAN_SO: str}, "Export Plan")
+    fv = read_tables(fv_files, str, "FlexView_PGDVendorBooking")
     pts_src = read_pts_files(pts_files)
 
     lines, raw = prepare_zrsd013(zr)
@@ -1244,7 +1283,7 @@ def render_pivot_page() -> None:
     )
     files = st.file_uploader(
         "FlexView_PTS (boleh banyak file, mis. per bulan)",
-        type=["xlsx", "xlsm", "csv"],
+        type=UPLOAD_TYPES,
         accept_multiple_files=True,
         key="pivot_files",
     )
@@ -1338,12 +1377,16 @@ def render_kpi_page() -> None:
         )
 
     c1, c2, c3, c4 = st.columns(4)
-    zr_file = c1.file_uploader("ZRSD013", type=["xlsx", "xlsm", "csv"])
-    plan_file = c2.file_uploader("Export Plan", type=["xlsx", "xlsm", "csv"])
-    fv_file = c3.file_uploader("FlexView_PGDVendorBooking", type=["xlsx", "xlsm", "csv"])
+    zr_file = c1.file_uploader("ZRSD013", type=UPLOAD_TYPES)
+    plan_file = c2.file_uploader(
+        "Export Plan (boleh banyak file)", type=UPLOAD_TYPES, accept_multiple_files=True, key="kpi_plan_files"
+    )
+    fv_file = c3.file_uploader(
+        "FlexView_PGDVendorBooking (boleh banyak file)", type=UPLOAD_TYPES, accept_multiple_files=True, key="kpi_fv_files"
+    )
     pts_file = c4.file_uploader(
         "FlexView_PTS (mentah atau hasil pivot; boleh banyak file)",
-        type=["xlsx", "xlsm", "csv"],
+        type=UPLOAD_TYPES,
         accept_multiple_files=True,
         key="kpi_pts_files",
     )
