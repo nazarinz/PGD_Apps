@@ -28,7 +28,8 @@ ITEM_COLS = ["Item category group", "Gen. item cat. grp"]
 ITEM_VALUE = "SAMM"
 STATUS_COLS = ["X-DChain status", "DChain status"]
 
-DEFAULT_COMBOS = "5030|10, 5030|TT, 4020|10"
+COMPARISON_COMBOS = (("4020", "10"), ("5030", "10"), ("5030", "TT"))
+DEFAULT_COMBOS = ", ".join(f"{org}|{channel}" for org, channel in COMPARISON_COMBOS)
 DEFAULT_ALIGN = [
     "Product Hierarchy", "Pricing Ref. Mtl", "Mtl statistics grp",
     "Material pricing grp", "Acct assignment grp", "Item category group",
@@ -366,7 +367,7 @@ def salesorg_check(df, combos, align_cols, ph_map):
     df = df.copy().reset_index(drop=True)
     df["Article No"] = df["Material description"].map(article_of)
     df["Sales org."] = df["Sales org."].map(norm_code)
-    df["Distr. Chl"] = df["Distr. Chl"].str.upper()
+    df["Distr. Chl"] = df["Distr. Chl"].map(norm_code).str.upper()
     df["Product Hierarchy"] = df["Product Hierarchy"].str.upper()
     df["PH Convert"] = df["Product Hierarchy"].map(ph_map).fillna("")
     df["_combo"] = list(zip(df["Sales org."], df["Distr. Chl"]))
@@ -377,9 +378,10 @@ def salesorg_check(df, combos, align_cols, ph_map):
     missing_map = {m: sorted(expected - p) for m, p in present.items() if expected - p}
     dup = df.duplicated(["Material", "Sales org.", "Distr. Chl"], keep=False)
 
-    # alignment antar sales org per material
+    # Cakupan kedua perbandingan tetap, meski daftar kombinasi wajib diubah.
+    comparison = df[df["_combo"].isin(COMPARISON_COMBOS)]
     align_rows, align_map = [], {}
-    for mat, g in df.groupby("Material", sort=False):
+    for mat, g in comparison.groupby("Material", sort=False):
         diffs = [c for c in align_cols if g[c].nunique() > 1]
         align_map[mat] = diffs
         for c in diffs:
@@ -391,7 +393,7 @@ def salesorg_check(df, combos, align_cols, ph_map):
     misalign_df = pd.DataFrame(align_rows, columns=["Article No", "Material", "Kolom", "Nilai berbeda"])
 
     # Product Hierarchy harus sama antar size dalam satu article
-    art_ph = df.groupby("Article No")["Product Hierarchy"].nunique()
+    art_ph = comparison.groupby("Article No")["Product Hierarchy"].nunique()
     art_ph_bad = set(art_ph[art_ph > 1].index)
 
     ref_expected = df["Material"].str[:15]
@@ -405,7 +407,8 @@ def salesorg_check(df, combos, align_cols, ph_map):
         miss = missing_map.get(r["Material"])
         if miss:
             notes.append("Kombinasi belum ada: " + ",".join(f"{a}/{b}" for a, b in miss))
-        if align_map.get(r["Material"]):
+        in_scope = r["_combo"] in COMPARISON_COMBOS
+        if in_scope and align_map.get(r["Material"]):
             notes.append("Tidak aligned: " + ",".join(align_map[r["Material"]]))
         if r["Pricing Ref. Mtl"] != ref_expected[r.name]:
             notes.append(f"Pricing Ref. Mtl harusnya {ref_expected[r.name]}")
@@ -413,7 +416,7 @@ def salesorg_check(df, combos, align_cols, ph_map):
             notes.append("Product Hierarchy kosong")
         elif r["PH Convert"] == "":
             notes.append(f"Product Hierarchy {r['Product Hierarchy']} tidak ada di mapping")
-        if r["Article No"] in art_ph_bad:
+        if in_scope and r["Article No"] in art_ph_bad:
             notes.append("Product Hierarchy beda antar size dalam article")
         for col in ITEM_COLS:
             if r[col].upper() != ITEM_VALUE:
@@ -580,7 +583,9 @@ master = [strip_uk(x) for x in master_text.split(",") if x.strip()]
 with st.expander("Pengaturan Sales Org Level"):
     combo_text = st.text_input("Kombinasi Sales org.|Distr. Chl yang harus ada per material",
                                value=DEFAULT_COMBOS)
-    align_cols = st.multiselect("Kolom yang harus aligned di semua Sales org. level",
+    st.caption("Alignment dan perbandingan Product Hierarchy antar size hanya berlaku "
+               "untuk 4020/10, 5030/10, dan 5030/TT.")
+    align_cols = st.multiselect("Kolom yang harus aligned pada tiga kombinasi tersebut",
                                 options=DEFAULT_ALIGN, default=DEFAULT_ALIGN)
     ph_text = st.text_area("Mapping Product Hierarchy | Nama (format kode|nama, satu per baris)",
                            value=DEFAULT_PH, height=200)
