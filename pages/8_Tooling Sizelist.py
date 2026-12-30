@@ -16,6 +16,7 @@ require_login()
 #   - NEW: Deteksi kolom Article (prioritas) atau Material sebagai
 #     alternatif; filter prefix FG/HS tetap sama.
 #   - NEW: Nama file output mengikuti nama upload dengan prefix Tooling_.
+#   - NEW: Header semua sheet abu-abu, bold, dan wrap text.
 # CHANGELOG v15:
 #   - NEW: Input "Force New" — daftar Sales Order yang dipaksa jadi
 #     Remark "New" walau tidak memenuhi aturan normal
@@ -410,6 +411,11 @@ def build_excel() -> bytes:
     output = BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter", datetime_format="m/d/yyyy") as writer:
         wb = writer.book
+        header_format = wb.add_format({
+            "font_name": "Calibri", "font_size": 9,
+            "font_color": "black", "bold": True, "text_wrap": True,
+            "bg_color": "#D9D9D9", "align": "center", "valign": "vcenter",
+        })
 
         # Buat 9 format sekali: 3 warna x 3 tipe cell.
         formats = {}
@@ -424,7 +430,7 @@ def build_excel() -> bytes:
 
         def write_sheet(ws, data: pd.DataFrame, colors: list[str]) -> None:
             for j, col in enumerate(data.columns):
-                ws.write(0, j, col, formats["black"]["text"])
+                ws.write(0, j, col, header_format)
             for i, (_, row) in enumerate(data.iterrows()):
                 fmt = formats[colors[i]]
                 for j, val in enumerate(row):
@@ -477,6 +483,8 @@ def build_excel() -> bytes:
         })
         summary.to_excel(writer, sheet_name="Summary", index=False)
         ws_sum = writer.sheets["Summary"]
+        for j, col in enumerate(summary.columns):
+            ws_sum.write(0, j, col, header_format)
         ws_sum.set_column(0, 0, 24)
         ws_sum.set_column(1, 1, 12)
 
