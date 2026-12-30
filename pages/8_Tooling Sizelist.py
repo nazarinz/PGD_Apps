@@ -3,7 +3,16 @@ from utils.auth import require_login
 require_login()
 
 # ==========================================
-# 8_Tooling Sizelist.py — PGD Apps (v15)
+# 8_Tooling Sizelist.py — PGD Apps (v16)
+# CHANGELOG v16:
+#   - FIX: Prioritas warna Cancel (purple) > New (red) > cfm (black)
+#     sama untuk Data dan ketiga sheet subtotal. Grouping, Remark,
+#     tanggal, dan penjumlahan quantity tetap seperti v15.
+#   - PERF: Format Excel dipakai ulang per warna/tipe dan setiap
+#     sheet detail/subtotal ditulis sekali (tanpa to_excel berulang).
+#   - FIX: Empat metric SO di Summary menghitung SO unik yang valid
+#     setelah normalisasi; jumlah baris ditampilkan terpisah.
+#     New (Forced) tetap hanya SO yang New karena override manual.
 # CHANGELOG v15:
 #   - NEW: Input "Force New" — daftar Sales Order yang dipaksa jadi
 #     Remark "New" walau tidak memenuhi aturan normal
@@ -53,7 +62,7 @@ DATE_COLS = ["Document Date", "LPD", "CRD", "PD"]
 
 # ==========================================
 st.set_page_config(page_title="PGD Apps — Tooling Sizelist", page_icon="📊", layout="wide")
-st.title("📊 PGD Tooling Sizelist — Subtotal Generator (v15)")
+st.title("📊 PGD Tooling Sizelist — Subtotal Generator (v16)")
 
 
 # ================= Helpers (global) =================
@@ -296,6 +305,11 @@ if "LPD" in df.columns:
 size_cols  = [c for c in df.columns if re.match(r'(?i)^UK_', str(c))]
 order_cols = ["Order Quantity"] + size_cols
 
+def status_color(has_new: bool, has_cancel: bool) -> str:
+    """Prioritas warna yang sama untuk detail dan subtotal."""
+    return "purple" if has_cancel else ("red" if has_new else "black")
+
+
 def make_subtotal(df: pd.DataFrame, group_cols) -> tuple[pd.DataFrame, list[str]]:
     """
     Bangun subtotal per grup.
@@ -317,7 +331,7 @@ def make_subtotal(df: pd.DataFrame, group_cols) -> tuple[pd.DataFrame, list[str]
 
         has_new    = (grp["Remark"].str.lower() == "new").any()
         has_cancel = grp["_SO_str"].isin(cancel_set).any()
-        color      = "red" if has_new else ("purple" if has_cancel else "black")
+        color      = status_color(has_new, has_cancel)
 
         row = dict(zip(group_cols, key_tuple))
         row["Remark"] = "New" if has_new else "cfm"
@@ -371,12 +385,10 @@ def row_colors(df: pd.DataFrame, cancel_set: set[str]) -> list[str]:
     colors = []
     for _, row in df.iterrows():
         so = str(row.get("_SO_str", row.get("Sales Order", "")))
-        if so in cancel_set:
-            colors.append("purple")
-        elif str(row.get("Remark", "")).lower() == "new":
-            colors.append("red")
-        else:
-            colors.append("black")
+        colors.append(status_color(
+            has_new=str(row.get("Remark", "")).lower() == "new",
+            has_cancel=so in cancel_set,
+        ))
     return colors
 
 color_main = row_colors(df, cancel_set)
@@ -391,40 +403,36 @@ def build_excel() -> bytes:
     with pd.ExcelWriter(output, engine="xlsxwriter", datetime_format="m/d/yyyy") as writer:
         wb = writer.book
 
-        def fmt_text(color: str = "black"):
-            return wb.add_format({"font_name": "Calibri", "font_size": 9,
-                                  "align": "center", "valign": "vcenter",
-                                  "font_color": color})
-
-        def fmt_date(color: str = "black"):
-            return wb.add_format({"font_name": "Calibri", "font_size": 9,
-                                  "align": "center", "valign": "vcenter",
-                                  "font_color": color, "num_format": "m/d/yyyy"})
-
-        def fmt_num(color: str = "black"):
-            return wb.add_format({"font_name": "Calibri", "font_size": 9,
-                                  "align": "center", "valign": "vcenter",
-                                  "font_color": color, "num_format": "0"})
+        # Buat 9 format sekali: 3 warna x 3 tipe cell.
+        formats = {}
+        for color in ("black", "red", "purple"):
+            base = {"font_name": "Calibri", "font_size": 9,
+                    "align": "center", "valign": "vcenter", "font_color": color}
+            formats[color] = {
+                "text": wb.add_format(base),
+                "date": wb.add_format({**base, "num_format": "m/d/yyyy"}),
+                "num": wb.add_format({**base, "num_format": "0"}),
+            }
 
         def write_sheet(ws, data: pd.DataFrame, colors: list[str]) -> None:
             for j, col in enumerate(data.columns):
-                ws.write(0, j, col, fmt_text("black"))
+                ws.write(0, j, col, formats["black"]["text"])
             for i, (_, row) in enumerate(data.iterrows()):
-                c = colors[i]
+                fmt = formats[colors[i]]
                 for j, val in enumerate(row):
                     if pd.isna(val):
-                        ws.write(i + 1, j, "", fmt_text(c))
+                        ws.write(i + 1, j, "", fmt["text"])
                     elif isinstance(val, (pd.Timestamp, np.datetime64)):
-                        ws.write_datetime(i + 1, j, pd.to_datetime(val), fmt_date(c))
+                        ws.write_datetime(i + 1, j, pd.to_datetime(val), fmt["date"])
                     elif isinstance(val, (int, float, np.number)) and not isinstance(val, bool):
                         fval = float(val)
                         # xlsxwriter menolak inf/-inf; pd.isna() tidak menangkapnya.
                         if np.isfinite(fval):
-                            ws.write_number(i + 1, j, fval, fmt_num(c))
+                            ws.write_number(i + 1, j, fval, fmt["num"])
                         else:
-                            ws.write(i + 1, j, "", fmt_text(c))
+                            ws.write(i + 1, j, "", fmt["text"])
                     else:
-                        ws.write(i + 1, j, str(val), fmt_text(c))
+                        ws.write(i + 1, j, str(val), fmt["text"])
             ws.freeze_panes(1, 0)
             ws.autofilter(0, 0, len(data), len(data.columns) - 1)
 
@@ -435,21 +443,33 @@ def build_excel() -> bytes:
             ("CRDPD_Mth_Sizes",crdpd_df,   color_crdpd),
         ]
         for sheet_name, data, colors in sheets:
-            data.to_excel(writer, sheet_name=sheet_name, index=False)
-            write_sheet(writer.sheets[sheet_name], data, colors)
+            ws = wb.add_worksheet(sheet_name)
+            write_sheet(ws, data, colors)
 
-        # Summary
-        total_so     = df["Sales Order"].nunique() if "Sales Order" in df else 0
-        total_new    = (df["Remark"].str.lower() == "new").sum()
-        total_cancel = df["_SO_str"].isin(cancel_set).sum()
-        total_forced = int((forced_new & ~rule_new).sum())  # ✅ NEW v15
+        # Summary: metric utama menghitung SO unik; breakdown baris
+        # dipisah agar SO multiline tidak terhitung sebagai beberapa SO.
+        valid_so = df["Sales Order"].notna() & df["_SO_str"].ne("")
+        new_mask = df["Remark"].str.lower().eq("new")
+        cancel_mask = df["_SO_str"].isin(cancel_set)
+        forced_mask = forced_new & ~rule_new
+
+        def count_so(mask):
+            return int(df.loc[valid_so & mask, "_SO_str"].nunique())
+
         summary = pd.DataFrame({
-            "Metric": ["Total SO", "Total New", "Total Cancel", "New (Forced)"],
-            "Value":  [total_so, int(total_new), int(total_cancel), total_forced]
+            "Metric": [
+                "Total SO", "Total New", "Total Cancel", "New (Forced)",
+                "Total Rows", "New Rows", "Cancel Rows", "New Rows (Forced)",
+            ],
+            "Value": [
+                int(df.loc[valid_so, "_SO_str"].nunique()),
+                count_so(new_mask), count_so(cancel_mask), count_so(forced_mask),
+                len(df), int(new_mask.sum()), int(cancel_mask.sum()), int(forced_mask.sum()),
+            ],
         })
         summary.to_excel(writer, sheet_name="Summary", index=False)
         ws_sum = writer.sheets["Summary"]
-        ws_sum.set_column(0, 0, 18)
+        ws_sum.set_column(0, 0, 24)
         ws_sum.set_column(1, 1, 12)
 
     return output.getvalue()
@@ -459,7 +479,7 @@ excel_bytes = build_excel()
 st.download_button(
     "⬇️ Download Excel",
     data=excel_bytes,
-    file_name="Tooling_Sizelist_v15.xlsx",
+    file_name="Tooling_Sizelist_v16.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 )
 
