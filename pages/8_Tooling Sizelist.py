@@ -15,6 +15,7 @@ require_login()
 #     New (Forced) tetap hanya SO yang New karena override manual.
 #   - NEW: Deteksi kolom Article (prioritas) atau Material sebagai
 #     alternatif; filter prefix FG/HS tetap sama.
+#   - NEW: Nama file output mengikuti nama upload dengan prefix Tooling_.
 # CHANGELOG v15:
 #   - NEW: Input "Force New" — daftar Sales Order yang dipaksa jadi
 #     Remark "New" walau tidak memenuhi aturan normal
@@ -54,6 +55,7 @@ import pandas as pd
 import numpy as np
 import streamlit as st
 from io import BytesIO
+from pathlib import Path
 
 # ================= Config =================
 REQUIRED_COLS = ["Sales Order", "Document Date", "Order Quantity",
@@ -481,11 +483,13 @@ def build_excel() -> bytes:
     return output.getvalue()
 
 excel_bytes = build_excel()
+# Output selalu berformat .xlsx, termasuk jika input berupa .xls.
+output_filename = f"Tooling_{Path(uploaded.name).stem}.xlsx"
 
 st.download_button(
     "⬇️ Download Excel",
     data=excel_bytes,
-    file_name="Tooling_Sizelist_v16.xlsx",
+    file_name=output_filename,
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 )
 
