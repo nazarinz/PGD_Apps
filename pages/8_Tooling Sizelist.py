@@ -13,6 +13,8 @@ require_login()
 #   - FIX: Empat metric SO di Summary menghitung SO unik yang valid
 #     setelah normalisasi; jumlah baris ditampilkan terpisah.
 #     New (Forced) tetap hanya SO yang New karena override manual.
+#   - NEW: Deteksi kolom Article (prioritas) atau Material sebagai
+#     alternatif; filter prefix FG/HS tetap sama.
 # CHANGELOG v15:
 #   - NEW: Input "Force New" — daftar Sales Order yang dipaksa jadi
 #     Remark "New" walau tidak memenuhi aturan normal
@@ -54,8 +56,9 @@ import streamlit as st
 from io import BytesIO
 
 # ================= Config =================
-REQUIRED_COLS = ["Sales Order", "Document Date", "Article", "Order Quantity",
+REQUIRED_COLS = ["Sales Order", "Document Date", "Order Quantity",
                  "CRD", "PD", "LPD", "Working Status"]
+ARTICLE_COLS = ("Article", "Material")
 ARTICLE_PREFIXES = ("FG", "HS")
 WS_NEW_VALUE = 10
 DATE_COLS = ["Document Date", "LPD", "CRD", "PD"]
@@ -92,7 +95,7 @@ Pastikan file memiliki kolom berikut:
 |--------------------|--------------------------------------------------------------|
 | **Sales Order**     | Nomor SO unik                                                |
 | **Document Date**   | Tanggal dokumen order                                       |
-| **Article**         | Kode artikel (gunakan prefix **FG** atau **HS** saja)       |
+| **Article / Material** | Kode artikel dengan prefix **FG** atau **HS** (salah satu kolom wajib) |
 | **Order Quantity**  | Jumlah order                                                |
 | **CRD**             | Customer Request Date                                       |
 | **PD**              | Planned Date                                                |
@@ -104,7 +107,10 @@ Pastikan file memiliki kolom berikut:
 # ================= Baca & Validasi =================
 df_raw = pd.read_excel(uploaded)
 
+article_col = next((c for c in ARTICLE_COLS if c in df_raw.columns), None)
 missing_cols = [c for c in REQUIRED_COLS if c not in df_raw.columns]
+if article_col is None:
+    missing_cols.append("Article atau Material")
 if missing_cols:
     st.error(f"❌ Kolom berikut tidak ditemukan di file: **{', '.join(missing_cols)}**")
     st.stop()
@@ -112,19 +118,19 @@ if missing_cols:
 with st.expander("🔍 DEBUG 1: Info Data Mentah (sebelum filter)", expanded=False):
     st.write(f"**Total rows awal:** {len(df_raw)}")
     st.write(f"**Kolom:** {list(df_raw.columns)}")
-    st.write("**Sample Article:**", df_raw["Article"].head(10).tolist())
+    st.write(f"**Sample {article_col}:**", df_raw[article_col].head(10).tolist())
     st.write("**Working Status (value counts):**")
     st.write(df_raw["Working Status"].value_counts())
     st.write("**Document Date sample:**")
     st.write(df_raw["Document Date"].head(10))
 
-# Filter Article FG / HS
+# Filter kode Article/Material FG / HS (Article diprioritaskan)
 before = len(df_raw)
-df = df_raw[df_raw["Article"].astype(str).str.startswith(ARTICLE_PREFIXES)].copy()
-st.info(f"✅ Filter Article {'/'.join(ARTICLE_PREFIXES)}: {before} rows → {len(df)} rows")
+df = df_raw[df_raw[article_col].astype(str).str.startswith(ARTICLE_PREFIXES)].copy()
+st.info(f"✅ Filter {article_col} {'/'.join(ARTICLE_PREFIXES)}: {before} rows → {len(df)} rows")
 
 if df.empty:
-    st.error("❌ Tidak ada data setelah filter Article. Periksa kolom Article di file kamu.")
+    st.error(f"❌ Tidak ada data setelah filter {article_col}. Periksa kolom {article_col} di file kamu.")
     st.stop()
 
 # ================= Input Eksekusi =================
@@ -254,7 +260,7 @@ with st.expander("🔍 DEBUG 3: Hasil Remark", expanded=True):
     st.write(f"- New karena dipaksa (tidak memenuhi aturan): **{int((forced_new & ~rule_new).sum())}** rows")
     not_found = sorted(force_new_set - set(df["_SO_str"]))
     if not_found:
-        st.warning(f"⚠️ SO Force New tidak ditemukan di data (setelah filter Article): {', '.join(not_found)}")
+        st.warning(f"⚠️ SO Force New tidak ditemukan di data (setelah filter {article_col}): {', '.join(not_found)}")
     st.dataframe(df[["Sales Order", "Document Date", "LPD", "Working Status", "Remark"]].head(20))
 
 # ================= Isi LPD Kosong =================
