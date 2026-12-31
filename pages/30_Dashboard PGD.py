@@ -329,8 +329,21 @@ def normalize_zrsd_headers(df, label="ZRSD1013", log=None):
     return df
 
 
+ZRSD_OVERLAP_KEYS = ["SO", "PO No.(Full)", "Customer PO item"]
+
+
+def normalize_overlap_key(series):
+    """Kunci order lintas export: samakan string/angka, spasi dan leading zero."""
+    key = (
+        series.astype("string").str.strip().str.upper()
+        .str.replace(r"(?<=\d)\.0+$", "", regex=True)
+        .str.replace(r"^0+(?=\d+$)", "", regex=True)
+    )
+    return key.mask(key.isin(["", "NAN", "NONE", "NULL", "NAT", "<NA>"]))
+
+
 def read_zrsd_files(files, log):
-    """Baca 1-2 export ZRSD1013, gabungkan baris sebelum cleaning."""
+    """Baca 1-2 export; jika dua file, urutan wajib Old lalu New."""
     if not 1 <= len(files) <= 2:
         raise ValueError("Upload minimal 1 dan maksimal 2 file ZRSD1013.")
 
@@ -355,20 +368,38 @@ def read_zrsd_files(files, log):
             f"Hanya di '{files[1].name}': {only_second}."
         )
 
-    # Deteksi SO yang muncul di kedua file; jangan hapus otomatis karena
-    # satu SO dapat terdiri dari beberapa baris/item yang sah.
-    if "SO" in frames[0].columns:
-        keys = [set(norm_key(frame["SO"]).dropna()) - {""} for frame in frames]
-        overlap = keys[0] & keys[1]
-        if overlap:
-            log.append(
-                f"PERINGATAN: {len(overlap):,} SO muncul di kedua file ZRSD1013. "
-                "Pastikan data Old dan New tidak tumpang tindih agar Quantity/KPI tidak terhitung ganda. "
-                "Tidak ada baris yang otomatis dihapus."
-            )
-
-    combined = pd.concat(frames, ignore_index=True, sort=False)
-    log.append(f"Total gabungan ZRSD1013: {len(combined):,} baris dari 2 file.")
+    # Prioritaskan semua baris New untuk line order yang sama. Jangan dedupe
+    # berdasarkan SO atau PO saja: satu order dapat memiliki beberapa item/line.
+    missing = [c for c in ZRSD_OVERLAP_KEYS if c not in frames[0].columns]
+    if missing:
+        raise ValueError(
+            "Tidak bisa memeriksa overlap Old/New. Kolom identitas yang diperlukan: "
+            + ", ".join(missing)
+        )
+    old, new = frames
+    old_keys, new_keys = (
+        frame[ZRSD_OVERLAP_KEYS].apply(normalize_overlap_key) for frame in (old, new)
+    )
+    old_valid, new_valid = old_keys.notna().all(axis=1), new_keys.notna().all(axis=1)
+    new_index = pd.MultiIndex.from_frame(new_keys.loc[new_valid]).unique()
+    # Hapus hanya baris Old yang memiliki identitas lengkap dan juga ada di New.
+    overlap = pd.Series(False, index=old.index)
+    overlap.loc[old_valid] = pd.MultiIndex.from_frame(old_keys.loc[old_valid]).isin(new_index)
+    old_keep = old.loc[~overlap]
+    missing_old, missing_new = int((~old_valid).sum()), int((~new_valid).sum())
+    if missing_old or missing_new:
+        log.append(
+            f"PERINGATAN: {missing_old:,} baris Old dan {missing_new:,} baris New "
+            "memiliki SO/PO/item kosong. Baris tersebut dipertahankan; overlap tidak dapat dipastikan."
+        )
+    overlap_keys = len(pd.MultiIndex.from_frame(old_keys.loc[overlap]).unique())
+    log.append(
+        f"Overlap ZRSD1013: {overlap_keys:,} line order cocok; "
+        f"{int(overlap.sum()):,} baris Old digantikan data New. "
+        f"Old dipertahankan: {len(old_keep):,} baris; New: {len(new):,} baris."
+    )
+    combined = pd.concat([old_keep, new], ignore_index=True, sort=False)
+    log.append(f"Total gabungan ZRSD1013: {len(combined):,} baris dari 2 file setelah overlap.")
     return combined
 
 
@@ -1556,16 +1587,17 @@ st.caption("Bersihkan export ZRSD1013, lookup Dashboard & CPR, bandingkan Qty / 
 
 with st.sidebar:
     st.header("Upload file")
-    sap_files = st.file_uploader(
-        "ZRSD1013 (wajib)",
-        type=["xlsx", "xlsb", "xls"],
-        accept_multiple_files=True,
-        help="Upload 1 atau 2 file (Old dan New). Header lama otomatis disamakan ke format terbaru, lalu baris digabung.",
+    sap_new = st.file_uploader(
+        "ZRSD1013 New (utama)", type=["xlsx", "xlsb", "xls"], key="pgd_zrsd_new",
+        help="File terbaru. Jika line order yang sama ada di Old, data New diprioritaskan.",
     )
-    if len(sap_files) > 2:
-        st.error("Maksimal 2 file ZRSD1013. Hapus file yang berlebih.")
-    elif sap_files:
-        st.caption(f"{len(sap_files)}/2 file ZRSD1013 dipilih.")
+    sap_old = st.file_uploader(
+        "ZRSD1013 Old (opsional)", type=["xlsx", "xlsb", "xls"], key="pgd_zrsd_old",
+        help="Data historis. Header lama otomatis disamakan; line yang hanya ada di Old tetap dipertahankan.",
+    )
+    # Urutan ini eksplisit, bukan berdasarkan nama file atau urutan upload.
+    sap_files = [f for f in (sap_old, sap_new) if f is not None]
+    st.caption(f"{len(sap_files)}/2 file ZRSD1013 dipilih (minimal 1 file).")
     dash_file = st.file_uploader("Dashboard (opsional)", type=["xlsx", "xlsb", "xls"])
     remark_file = st.file_uploader("Remark tambahan (opsional, kolom: Remark, SO)", type=["xlsx", "xls"])
     so_attr_file = st.file_uploader(
@@ -1690,7 +1722,7 @@ if run and 1 <= len(sap_files) <= 2 and booking_ready:
             )
             result["log"] = log
             result["shape_awal"] = df_raw.shape
-            result["sap_files"] = [uploaded.name for uploaded in sap_files]
+            result["sap_files"] = [f"{role}: {uploaded.name}" for role, uploaded in (("Old", sap_old), ("New", sap_new)) if uploaded is not None]
             result["stamp"] = datetime.datetime.now().strftime("%Y%m%d_%H%M")
             st.session_state["pgd_cleaner_result"] = result
     except ValueError as e:
@@ -1710,6 +1742,8 @@ if "pgd_cleaner_result" in st.session_state:
     for msg in res.get("log", []):
         if msg.startswith("PERINGATAN:"):
             st.warning(msg)
+        elif msg.startswith("Overlap ZRSD1013:"):
+            st.info(msg)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Baris awal", f"{res['shape_awal'][0]:,}")
@@ -1830,4 +1864,4 @@ if "pgd_cleaner_result" in st.session_state:
         else:
             st.write("Tidak ada peringatan.")
 else:
-    st.info("Upload 1 atau 2 file ZRSD1013 (Old dan New) di sidebar, lalu klik **Proses**.")
+    st.info("Upload ZRSD1013 New dan/atau Old di sidebar, lalu klik **Proses**.")
