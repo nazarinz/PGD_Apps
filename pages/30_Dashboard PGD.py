@@ -286,6 +286,49 @@ def read_excel_file(uploaded):
     return pd.read_excel(buf)
 
 
+# Header export lama dan baru diseragamkan ke nama kolom ZRSD1013 terbaru.
+# Quantity mengikuti nama yang sudah digunakan oleh pipeline existing.
+ZRSD_CANONICAL_HEADERS = [
+    "Client No", "Order Plant", "Brand Plant Name", "SO", "Order Type",
+    "Order Type Description", "PO No.(Full)", "Customer PO item", "PO No.(Short)",
+    "Merchandise Category 2", "Quantity", "Model Name", "Article No", "SAP Material",
+    "Pattern Code(Up.No.)", "Model No", "Outsole Mold", "Gender", "Category 1",
+    "Category 2", "Category 3", "Unit Price", "Classification Code", "DRC",
+    "Delay/Early - Confirmation PD", "Delay/Early - Confirmation CRD",
+    "Delay - PO PSDD Update", "Delay - PO PD Update", "MDP", "PDP", "SDP",
+    "Article Lead time", "Cust Ord No", "Ship-to-Sort1", "Ship-to Country",
+    "Ship to Name", "Document Date", "FPD", "LPD", "CRD", "PSDD", "FCR Date",
+    "PODD", "PD", "PO Date", "Actual PGI", "Segment", "S&P LPD", "Currency",
+]
+ZRSD_HEADER_MAP = {col.casefold(): col for col in ZRSD_CANONICAL_HEADERS}
+ZRSD_HEADER_MAP.update({
+    "site": "Order Plant",
+    "brand fty name": "Brand Plant Name",
+    "quanity": "Quantity",
+})
+
+
+def normalize_zrsd_headers(df, label="ZRSD1013", log=None):
+    """Normalisasi spasi, kapitalisasi dan alias header (tanpa mengubah isi kolom)."""
+    original = list(df.columns)
+    cleaned = [re.sub(r"\s+", " ", str(col)).strip() for col in original]
+    headers = pd.Index([
+        ZRSD_HEADER_MAP.get(col.casefold(), col.replace("Quanity", "Quantity"))
+        for col in cleaned
+    ])
+    if headers.has_duplicates:
+        duplicates = headers[headers.duplicated(keep=False)].unique().tolist()
+        raise ValueError(
+            f"File '{label}' memiliki header duplikat setelah normalisasi: {', '.join(duplicates)}. "
+            "Periksa kolom yang memiliki arti sama."
+        )
+    df.columns = headers
+    changes = [f"{old} → {new}" for old, new in zip(original, headers) if str(old) != new]
+    if changes and log is not None:
+        log.append(f"Mapping header ZRSD1013 ({label}): " + "; ".join(changes))
+    return df
+
+
 def read_zrsd_files(files, log):
     """Baca 1-2 export ZRSD1013, gabungkan baris sebelum cleaning."""
     if not 1 <= len(files) <= 2:
@@ -293,28 +336,23 @@ def read_zrsd_files(files, log):
 
     frames = []
     for uploaded in files:
-        frame = read_excel_file(uploaded)
+        frame = normalize_zrsd_headers(read_excel_file(uploaded), uploaded.name, log)
         log.append(f"ZRSD1013: {uploaded.name} — {len(frame):,} baris.")
         frames.append(frame)
 
-    # Jalur satu file sama seperti sebelumnya.
     if len(frames) == 1:
         return frames[0]
 
-    # Samakan header dengan aturan cleaning existing agar concat selaras.
-    for frame, uploaded in zip(frames, files):
-        frame.columns = (
-            frame.columns.astype(str)
-            .str.strip()
-            .str.replace(r"\s+", " ", regex=True)
-        )
-        frame.columns = [c.replace("Quanity", "Quantity") for c in frame.columns]
-        if frame.columns.has_duplicates:
-            raise ValueError(f"File '{uploaded.name}' memiliki header duplikat setelah dirapikan.")
-
-    if set(frames[0].columns) != set(frames[1].columns):
+    # Alias telah dipetakan sebelum pemeriksaan; perbedaan kolom yang benar-benar
+    # berbeda tetap dilaporkan agar field yang diperlukan KPI tidak hilang.
+    cols_first, cols_second = set(frames[0].columns), set(frames[1].columns)
+    if cols_first != cols_second:
+        only_first = ", ".join(sorted(cols_first - cols_second)) or "—"
+        only_second = ", ".join(sorted(cols_second - cols_first)) or "—"
         raise ValueError(
-            "Header kedua file ZRSD1013 berbeda. Samakan kolom export Old dan New sebelum diproses."
+            "Header kedua file ZRSD1013 masih berbeda setelah mapping. "
+            f"Hanya di '{files[0].name}': {only_first}. "
+            f"Hanya di '{files[1].name}': {only_second}."
         )
 
     # Deteksi SO yang muncul di kedua file; jangan hapus otomatis karena
@@ -349,13 +387,7 @@ def clean_data(df, df_dash, cpr_models, remark_df, so_attr_df, log, include_book
     qty_col_dash = None
 
     # ---------- 2. Rapikan nama kolom ----------
-    df = df.copy()
-    df.columns = (
-        df.columns.astype(str)
-        .str.strip()
-        .str.replace(r"\s+", " ", regex=True)
-    )
-    df.columns = [c.replace("Quanity", "Quantity") for c in df.columns]
+    df = normalize_zrsd_headers(df.copy())
     orig_cols = list(df.columns)  # kolom asli dari ZRSD1013 (untuk pewarnaan header)
 
     # ---------- 3. Bersihkan spasi pada data teks ----------
@@ -1528,7 +1560,7 @@ with st.sidebar:
         "ZRSD1013 (wajib)",
         type=["xlsx", "xlsb", "xls"],
         accept_multiple_files=True,
-        help="Upload 1 atau 2 file (Old dan New). File digabung berdasarkan baris, bukan dibandingkan.",
+        help="Upload 1 atau 2 file (Old dan New). Header lama otomatis disamakan ke format terbaru, lalu baris digabung.",
     )
     if len(sap_files) > 2:
         st.error("Maksimal 2 file ZRSD1013. Hapus file yang berlebih.")
