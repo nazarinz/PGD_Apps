@@ -286,6 +286,54 @@ def read_excel_file(uploaded):
     return pd.read_excel(buf)
 
 
+def read_zrsd_files(files, log):
+    """Baca 1-2 export ZRSD1013, gabungkan baris sebelum cleaning."""
+    if not 1 <= len(files) <= 2:
+        raise ValueError("Upload minimal 1 dan maksimal 2 file ZRSD1013.")
+
+    frames = []
+    for uploaded in files:
+        frame = read_excel_file(uploaded)
+        log.append(f"ZRSD1013: {uploaded.name} — {len(frame):,} baris.")
+        frames.append(frame)
+
+    # Jalur satu file sama seperti sebelumnya.
+    if len(frames) == 1:
+        return frames[0]
+
+    # Samakan header dengan aturan cleaning existing agar concat selaras.
+    for frame, uploaded in zip(frames, files):
+        frame.columns = (
+            frame.columns.astype(str)
+            .str.strip()
+            .str.replace(r"\s+", " ", regex=True)
+        )
+        frame.columns = [c.replace("Quanity", "Quantity") for c in frame.columns]
+        if frame.columns.has_duplicates:
+            raise ValueError(f"File '{uploaded.name}' memiliki header duplikat setelah dirapikan.")
+
+    if set(frames[0].columns) != set(frames[1].columns):
+        raise ValueError(
+            "Header kedua file ZRSD1013 berbeda. Samakan kolom export Old dan New sebelum diproses."
+        )
+
+    # Deteksi SO yang muncul di kedua file; jangan hapus otomatis karena
+    # satu SO dapat terdiri dari beberapa baris/item yang sah.
+    if "SO" in frames[0].columns:
+        keys = [set(norm_key(frame["SO"]).dropna()) - {""} for frame in frames]
+        overlap = keys[0] & keys[1]
+        if overlap:
+            log.append(
+                f"PERINGATAN: {len(overlap):,} SO muncul di kedua file ZRSD1013. "
+                "Pastikan data Old dan New tidak tumpang tindih agar Quantity/KPI tidak terhitung ganda. "
+                "Tidak ada baris yang otomatis dihapus."
+            )
+
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    log.append(f"Total gabungan ZRSD1013: {len(combined):,} baris dari 2 file.")
+    return combined
+
+
 # =========================================================
 # PIPELINE UTAMA
 # =========================================================
@@ -1458,7 +1506,16 @@ st.caption("Bersihkan export ZRSD1013, lookup Dashboard & CPR, bandingkan Qty / 
 
 with st.sidebar:
     st.header("Upload file")
-    sap_file = st.file_uploader("ZRSD1013 (wajib)", type=["xlsx", "xlsb", "xls"])
+    sap_files = st.file_uploader(
+        "ZRSD1013 (wajib)",
+        type=["xlsx", "xlsb", "xls"],
+        accept_multiple_files=True,
+        help="Upload 1 atau 2 file (Old dan New). File digabung berdasarkan baris, bukan dibandingkan.",
+    )
+    if len(sap_files) > 2:
+        st.error("Maksimal 2 file ZRSD1013. Hapus file yang berlebih.")
+    elif sap_files:
+        st.caption(f"{len(sap_files)}/2 file ZRSD1013 dipilih.")
     dash_file = st.file_uploader("Dashboard (opsional)", type=["xlsx", "xlsb", "xls"])
     remark_file = st.file_uploader("Remark tambahan (opsional, kolom: Remark, SO)", type=["xlsx", "xls"])
     so_attr_file = st.file_uploader(
@@ -1476,14 +1533,14 @@ with st.sidebar:
         height=180,
         placeholder="GWD59\nOQI15\n\natau: GWD59, OQI15",
     )
-    run = st.button("Proses", type="primary", disabled=sap_file is None, use_container_width=True)
+    run = st.button("Proses", type="primary", disabled=not 1 <= len(sap_files) <= 2, use_container_width=True)
     st.caption("Sheet pertama dari tiap file yang dibaca. Kolom CPR = Y jika Model No ada di daftar.")
 
-if run and sap_file is not None:
+if run and 1 <= len(sap_files) <= 2:
     log = []
     try:
         with st.spinner("Memproses data..."):
-            df_raw = read_excel_file(sap_file)
+            df_raw = read_zrsd_files(sap_files, log)
             df_dash_in = read_excel_file(dash_file) if dash_file else None
             cpr_models = parse_model_list(cpr_text)
             remark_in = read_excel_file(remark_file) if remark_file else None
@@ -1497,6 +1554,7 @@ if run and sap_file is not None:
             )
             result["log"] = log
             result["shape_awal"] = df_raw.shape
+            result["sap_files"] = [uploaded.name for uploaded in sap_files]
             result["stamp"] = datetime.datetime.now().strftime("%Y%m%d_%H%M")
             st.session_state["result"] = result
     except ValueError as e:
@@ -1510,6 +1568,12 @@ if run and sap_file is not None:
 if "result" in st.session_state:
     res = st.session_state["result"]
     df = res["df"]
+
+    if res.get("sap_files"):
+        st.caption("Sumber ZRSD1013: " + " + ".join(res["sap_files"]))
+    for msg in res.get("log", []):
+        if msg.startswith("PERINGATAN:"):
+            st.warning(msg)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Baris awal", f"{res['shape_awal'][0]:,}")
@@ -1609,4 +1673,4 @@ if "result" in st.session_state:
         else:
             st.write("Tidak ada peringatan.")
 else:
-    st.info("Upload file ZRSD1013 di sidebar, lalu klik **Proses**.")
+    st.info("Upload 1 atau 2 file ZRSD1013 (Old dan New) di sidebar, lalu klik **Proses**.")
