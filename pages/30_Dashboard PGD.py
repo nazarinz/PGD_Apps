@@ -337,7 +337,7 @@ def read_zrsd_files(files, log):
 # =========================================================
 # PIPELINE UTAMA
 # =========================================================
-def clean_data(df, df_dash, cpr_models, remark_df, so_attr_df, log):
+def clean_data(df, df_dash, cpr_models, remark_df, so_attr_df, log, include_booking=False):
     warn = log.append
 
     dropped_pos = set()  # PO yang barisnya dihapus (Pending Cancel)
@@ -480,6 +480,17 @@ def clean_data(df, df_dash, cpr_models, remark_df, so_attr_df, log):
                 f"Master data SAP: {n_file_so} SO di file, {int(filled_rows.sum())} baris di data terisi, "
                 f"{n_unused} SO di file tidak ada di data."
             )
+
+    # Capture SAP booking inputs before the existing CRD fallback.
+    booking_rows = None
+    booking_row_id = "_pgd_booking_row_id"
+    if include_booking:
+        if booking_row_id in df.columns:
+            raise ValueError(f"Kolom internal '{booking_row_id}' sudah ada di ZRSD1013.")
+        booking_cols = ["PO No.(Full)", "SO", "Customer PO item", "Article No",
+                        "Quantity", "CRD", "PSDD", "PODD"]
+        booking_rows = df[[c for c in booking_cols if c in df.columns]].reset_index(drop=True).copy()
+        df[booking_row_id] = np.arange(len(df))
 
     # ---------- 6b. Isi kosong FPD/LPD/PSDD/PODD dengan CRD ----------
     if "CRD" in df.columns:
@@ -1096,6 +1107,12 @@ def clean_data(df, df_dash, cpr_models, remark_df, so_attr_df, log):
     remaining_cols = [c for c in df.columns if c not in existing_desired]
     df = df[existing_desired + remaining_cols]
 
+    if booking_rows is not None:
+        row_ids = df.pop(booking_row_id)
+        if len(row_ids) != len(booking_rows) or row_ids.duplicated().any():
+            raise ValueError("Vendor Booking KPI: jumlah baris SAP berubah saat cleaning.")
+        booking_rows = booking_rows.iloc[row_ids.to_numpy(dtype=int)].reset_index(drop=True)
+
     # ---------- 9. Cek missing & duplicate ----------
     missing_summary = df.isna().sum()
     missing_summary = missing_summary[missing_summary > 0]
@@ -1113,6 +1130,7 @@ def clean_data(df, df_dash, cpr_models, remark_df, so_attr_df, log):
         "missing_summary": missing_summary,
         "dup_count": dup_count,
         "orig_cols": orig_cols,
+        **({"booking_rows": booking_rows} if include_booking else {}),
     }
 
 
@@ -1457,7 +1475,7 @@ def _write_pivot_sheet(workbook, pv, df):
     ws.freeze_panes(R_CAP, 1)
 
 
-def to_excel_bytes(df, df_qty_report, df_dash_only, orig_cols=None, pivot=None):
+def to_excel_bytes(df, df_qty_report, df_dash_only, orig_cols=None, pivot=None, booking_sheets=None):
     import xlsxwriter
 
     orig = set(orig_cols or [])
@@ -1484,6 +1502,8 @@ def to_excel_bytes(df, df_qty_report, df_dash_only, orig_cols=None, pivot=None):
         _write_pivot_sheet(workbook, pivot, df)
     _write_styled_sheet(workbook, "Qty Mismatch Report", df_qty_report, {}, formats)
     _write_styled_sheet(workbook, "Dashboard Not in SAP", df_dash_only, {}, formats, date_like=True)
+    for name, table in (booking_sheets or {}).items():
+        _write_styled_sheet(workbook, name, table, {}, formats)
 
     workbook.close()
     return buf.getvalue()
@@ -1533,10 +1553,50 @@ with st.sidebar:
         height=180,
         placeholder="GWD59\nOQI15\n\natau: GWD59, OQI15",
     )
-    run = st.button("Proses", type="primary", disabled=not 1 <= len(sap_files) <= 2, use_container_width=True)
+    st.divider()
+    include_booking = st.checkbox("Tambahkan Vendor Booking KPI (opsional)", value=False)
+    booking_ready = True
+    if include_booking:
+        from utils import vendor_booking_kpi as booking_kpi
+
+        pts_files = st.file_uploader(
+            "FlexView_PTS / PTS hasil pivot (wajib)",
+            type=booking_kpi.UPLOAD_TYPES, accept_multiple_files=True,
+            key="pgd_booking_pts", help="File mentah atau hasil Pivot FlexView_PTS.",
+        )
+        plan_files = st.file_uploader(
+            "Export Plan (wajib)", type=booking_kpi.UPLOAD_TYPES,
+            accept_multiple_files=True, key="pgd_booking_plan",
+        )
+        fv_files = st.file_uploader(
+            "FlexView_PGDVendorBooking (wajib)", type=booking_kpi.UPLOAD_TYPES,
+            accept_multiple_files=True, key="pgd_booking_fv",
+        )
+        with st.expander("Pengaturan Vendor Booking KPI"):
+            booking_today = pd.Timestamp(st.date_input("Tanggal acuan", value=datetime.date.today(), key="pgd_booking_today"))
+            booking_lead = st.number_input(
+                "Max Booking = ECRD minus (hari)", min_value=0,
+                value=booking_kpi.DEFAULT_LEAD_DAYS, key="pgd_booking_lead",
+            )
+            booking_keys = st.text_area(
+                "Kata kunci LSP 3PL (satu per baris)",
+                value="\n".join(booking_kpi.DEFAULT_3PL_KEYS), key="pgd_booking_keys",
+            )
+            booking_excluded = st.multiselect(
+                "Status PTS yang dikeluarkan", ["Rejected", "Active", "Accepted"],
+                default=booking_kpi.DEFAULT_EXCLUDED_STATUS, key="pgd_booking_excluded",
+            )
+        booking_ready = all((pts_files, plan_files, fv_files))
+        if not booking_ready:
+            st.info("Upload ketiga jenis file untuk mengaktifkan proses Vendor Booking KPI.")
+    run = st.button(
+        "Proses", type="primary",
+        disabled=not (1 <= len(sap_files) <= 2 and booking_ready),
+        use_container_width=True,
+    )
     st.caption("Sheet pertama dari tiap file yang dibaca. Kolom CPR = Y jika Model No ada di daftar.")
 
-if run and 1 <= len(sap_files) <= 2:
+if run and 1 <= len(sap_files) <= 2 and booking_ready:
     log = []
     try:
         with st.spinner("Memproses data..."):
@@ -1546,27 +1606,67 @@ if run and 1 <= len(sap_files) <= 2:
             remark_in = read_excel_file(remark_file) if remark_file else None
             so_attr_in = read_excel_file(so_attr_file) if so_attr_file else None
 
-            result = clean_data(df_raw, df_dash_in, cpr_models, remark_in, so_attr_in, log)
+            result = clean_data(
+                df_raw, df_dash_in, cpr_models, remark_in, so_attr_in, log,
+                include_booking=include_booking,
+            )
+            if include_booking:
+                cfg = booking_kpi.KpiConfig(
+                    lead_days=int(booking_lead),
+                    keys_3pl=tuple(k.strip() for k in booking_keys.splitlines() if k.strip()),
+                    excluded_status=tuple(booking_excluded),
+                    today=booking_today,
+                )
+                summary, detail, report = booking_kpi.enrich_cleaner(
+                    result.pop("booking_rows"), plan_files, fv_files, pts_files, cfg,
+                )
+                main = result["df"].copy()
+                for col in booking_kpi.COMPUTED_COLS:
+                    main[col] = summary[col].to_numpy()
+                result["df"] = main
+                result["orig_cols"] = [c for c in result["orig_cols"] if c not in booking_kpi.COMPUTED_COLS]
+                missing = main.isna().sum()
+                result["missing_summary"] = missing[missing > 0]
+                parts = booking_kpi.split_by_remark(detail)
+                sheets = {}
+                for name, part in parts.items():
+                    sheets[f"Booking Detail {name}"] = part
+                    sheets[f"Booking Daily {name}"] = booking_kpi.daily_kpi(part, cfg.today)
+                sheets["PTS Match"] = report
+                result["booking_sheets"] = sheets
+                result["booking_daily"] = booking_kpi.daily_kpi(detail, cfg.today)
+                result["booking_today"] = cfg.today
+                result["booking_lead"] = cfg.lead_days
+                log.append(
+                    f"Vendor Booking KPI: {len(detail):,} baris detail PTS, "
+                    f"{len(main):,} baris Sheet1 (jumlah baris dan Quantity SAP tetap)."
+                )
+                if len(summary[summary["Vendor's Booking KPI"] == "MIXED"]):
+                    log.append("Vendor Booking KPI: MIXED = satu line memiliki status booking berbeda; lihat Booking Detail.")
+                n_check = int((report["Match Status"] != booking_kpi.R_OK).sum())
+                if n_check:
+                    log.append(f"PERINGATAN: {n_check:,} PTS perlu diperiksa di sheet PTS Match.")
             cap_in = read_excel_file(cap_file) if cap_file else None
             result["pivot"] = build_capacity_pivot(result["df"], cap_in, log.append)
             result["excel"] = to_excel_bytes(
-                result["df"], result["qty_report"], result["dash_only"], result["orig_cols"], result["pivot"]
+                result["df"], result["qty_report"], result["dash_only"], result["orig_cols"], result["pivot"],
+                result.get("booking_sheets"),
             )
             result["log"] = log
             result["shape_awal"] = df_raw.shape
             result["sap_files"] = [uploaded.name for uploaded in sap_files]
             result["stamp"] = datetime.datetime.now().strftime("%Y%m%d_%H%M")
-            st.session_state["result"] = result
+            st.session_state["pgd_cleaner_result"] = result
     except ValueError as e:
         st.error(str(e))
-        st.session_state.pop("result", None)
+        st.session_state.pop("pgd_cleaner_result", None)
     except Exception as e:
         st.error("Terjadi error saat memproses data.")
         st.exception(e)
-        st.session_state.pop("result", None)
+        st.session_state.pop("pgd_cleaner_result", None)
 
-if "result" in st.session_state:
-    res = st.session_state["result"]
+if "pgd_cleaner_result" in st.session_state:
+    res = st.session_state["pgd_cleaner_result"]
     df = res["df"]
 
     if res.get("sap_files"):
@@ -1589,9 +1689,30 @@ if "result" in st.session_state:
         type="primary",
     )
 
-    tab_data, tab_sum, tab_cap, tab_qty, tab_dash, tab_log = st.tabs(
-        ["Hasil", "Ringkasan Compare", "Capacity Pivot", "Qty Mismatch Report", "Dashboard Not in SAP", "Log"]
-    )
+    tab_names = ["Hasil", "Ringkasan Compare", "Capacity Pivot", "Qty Mismatch Report", "Dashboard Not in SAP", "Log"]
+    if res.get("booking_sheets"):
+        tab_names.append("Vendor Booking KPI")
+    tabs = st.tabs(tab_names)
+    tab_data, tab_sum, tab_cap, tab_qty, tab_dash, tab_log = tabs[:6]
+
+    if res.get("booking_sheets"):
+        with tabs[6]:
+            st.caption(
+                f"Tanggal acuan {res['booking_today']:%m/%d/%Y}; "
+                f"Max Booking = ECRD / Ex-Plan / PODD - {res['booking_lead']} hari. "
+                "KPI harian menggunakan detail alokasi PTS. Sheet1 tetap satu baris per line SAP."
+            )
+            daily = res["booking_daily"]
+            due_qty = daily["Total_Qty"].sum()
+            ontime_qty = daily["Ontime_Qty"].sum()
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total Qty jatuh tempo", f"{due_qty:,.0f}")
+            m2.metric("Ontime Qty", f"{ontime_qty:,.0f}")
+            m3.metric("Booking KPI", f"{ontime_qty / due_qty:.1%}" if due_qty else "—")
+            st.dataframe(for_display(daily), use_container_width=True, hide_index=True)
+            sheet = st.selectbox("Laporan Booking", list(res["booking_sheets"]), key="pgd_booking_report")
+            st.dataframe(for_display(res["booking_sheets"][sheet]), use_container_width=True, hide_index=True)
+            st.caption("Untuk line dengan beberapa PTS, tanggal yang berbeda tersedia pada Booking Detail; tanggal tersebut dikosongkan di Sheet1 agar tetap bertipe tanggal.")
 
     with tab_data:
         view = df
