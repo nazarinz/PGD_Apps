@@ -1638,12 +1638,13 @@ if run and 1 <= len(sap_files) <= 2 and booking_ready:
                     reports[f"Booking Daily {name}"] = booking_kpi.daily_kpi(part, cfg.today)
                 reports["PTS Match"] = report
                 result["booking_reports"] = reports
-                result["booking_daily"] = booking_kpi.daily_kpi(detail, cfg.today)
+                result["booking_daily"] = booking_kpi.daily_kpi(parts[booking_kpi.REMARK_3PL], cfg.today)
                 result["booking_today"] = cfg.today
                 result["booking_lead"] = cfg.lead_days
                 log.append(
                     f"Vendor Booking KPI: {len(detail):,} baris detail PTS, "
-                    f"{len(main):,} baris Sheet1 (jumlah baris dan Quantity SAP tetap)."
+                    f"{len(main):,} baris Sheet1 (jumlah baris dan Quantity SAP tetap); "
+                    f"{int(summary['LSP Remark'].eq(booking_kpi.REMARK_3PL).sum()):,} baris dengan data Booking 3PL."
                 )
                 if len(summary[summary["Vendor's Booking KPI"] == "MIXED"]):
                     log.append("Vendor Booking KPI: MIXED = satu line memiliki status booking berbeda; lihat Booking Detail di tab Vendor Booking KPI.")
@@ -1703,7 +1704,7 @@ if "pgd_cleaner_result" in st.session_state:
             st.caption(
                 f"Tanggal acuan {res['booking_today']:%m/%d/%Y}; "
                 f"Max Booking = ECRD / Ex-Plan / PODD - {res['booking_lead']} hari. "
-                "KPI harian menggunakan detail alokasi PTS. File Excel hanya menambah 12 kolom booking di Sheet1."
+                "KPI harian dan 12 kolom booking di Sheet1 hanya untuk 3PL. Preview detail semua LSP tersedia untuk pengecekan."
             )
             daily = res["booking_daily"]
             due_qty = daily["Total_Qty"].sum()
@@ -1715,7 +1716,7 @@ if "pgd_cleaner_result" in st.session_state:
             st.dataframe(for_display(daily), use_container_width=True, hide_index=True)
             report_name = st.selectbox("Laporan Booking (preview saja)", list(res["booking_reports"]), key="pgd_booking_report")
             st.dataframe(for_display(res["booking_reports"][report_name]), use_container_width=True, hide_index=True)
-            st.caption("Untuk line dengan beberapa PTS, tanggal yang berbeda tersedia pada Booking Detail; tanggal tersebut dikosongkan di Sheet1 agar tetap bertipe tanggal.")
+            st.caption("Baris SAP Non 3PL dan Unknown tetap ada, tetapi kolom booking kosong. Jika satu line memiliki PTS 3PL dan Non 3PL, hanya bagian 3PL yang masuk ke Sheet1.")
 
     with tab_data:
         view = df

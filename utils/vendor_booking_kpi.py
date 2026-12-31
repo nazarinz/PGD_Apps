@@ -1068,7 +1068,7 @@ def _date_summary(series):
 
 
 def enrich_cleaner(source, plan_files, fv_files, pts_files, cfg):
-    """Return booking columns indexed by original row, and exact allocated detail.
+    """Return 3PL-only booking columns indexed by original row, and all allocated detail.
     
     Source is captured before the cleaner fills missing dates with CRD, so
     booking matching/deadlines follow the standalone KPI's date semantics.
@@ -1109,7 +1109,11 @@ def enrich_cleaner(source, plan_files, fv_files, pts_files, cfg):
             aggregations[col] = lambda s: s.iloc[0] if s.nunique(dropna=False) == 1 else "MIXED"
         else:
             aggregations[col] = _unique_summary
-    summary = grouped.agg(aggregations).reindex(source.index)
+    # Filter allocations BEFORE aggregation: mixed 3PL/Non 3PL lines contribute
+    # only their 3PL portion. Reindex to preserve every original SAP row,
+    # leaving all booking fields blank for lines without any 3PL allocation.
+    grouped_3pl = detail.loc[detail["LSP Remark"].eq(REMARK_3PL)].groupby(SOURCE_ROW, sort=False)
+    summary = grouped_3pl.agg(aggregations).reindex(source.index)
     for col in DATE_RESULTS:
         summary[col] = pd.to_datetime(summary[col], errors="coerce")
     detail = detail.drop(columns=[SOURCE_ROW])
