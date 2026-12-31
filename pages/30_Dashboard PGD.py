@@ -1475,7 +1475,7 @@ def _write_pivot_sheet(workbook, pv, df):
     ws.freeze_panes(R_CAP, 1)
 
 
-def to_excel_bytes(df, df_qty_report, df_dash_only, orig_cols=None, pivot=None, booking_sheets=None):
+def to_excel_bytes(df, df_qty_report, df_dash_only, orig_cols=None, pivot=None):
     import xlsxwriter
 
     orig = set(orig_cols or [])
@@ -1502,8 +1502,6 @@ def to_excel_bytes(df, df_qty_report, df_dash_only, orig_cols=None, pivot=None, 
         _write_pivot_sheet(workbook, pivot, df)
     _write_styled_sheet(workbook, "Qty Mismatch Report", df_qty_report, {}, formats)
     _write_styled_sheet(workbook, "Dashboard Not in SAP", df_dash_only, {}, formats, date_like=True)
-    for name, table in (booking_sheets or {}).items():
-        _write_styled_sheet(workbook, name, table, {}, formats)
 
     workbook.close()
     return buf.getvalue()
@@ -1620,20 +1618,26 @@ if run and 1 <= len(sap_files) <= 2 and booking_ready:
                 summary, detail, report = booking_kpi.enrich_cleaner(
                     result.pop("booking_rows"), plan_files, fv_files, pts_files, cfg,
                 )
-                main = result["df"].copy()
-                for col in booking_kpi.COMPUTED_COLS:
+                booking_cols = [
+                    "Ex-Plan", "PTS", "Issue Date", "Estimated Cargo Ready Date",
+                    "PTS Status", "Max Booking", "Vendor's Booking KPI",
+                    "Vendor's Booking Ontime Qty", "LSP Remark", "LSP", "Mode", "Match Status",
+                ]
+                main = result["df"].drop(columns=booking_cols, errors="ignore").copy()
+                for col in booking_cols:
                     main[col] = summary[col].to_numpy()
                 result["df"] = main
-                result["orig_cols"] = [c for c in result["orig_cols"] if c not in booking_kpi.COMPUTED_COLS]
+                result["orig_cols"] = [c for c in result["orig_cols"] if c not in booking_cols]
                 missing = main.isna().sum()
                 result["missing_summary"] = missing[missing > 0]
                 parts = booking_kpi.split_by_remark(detail)
-                sheets = {}
+                # Reports remain available for review in Streamlit, not in the Excel output.
+                reports = {}
                 for name, part in parts.items():
-                    sheets[f"Booking Detail {name}"] = part
-                    sheets[f"Booking Daily {name}"] = booking_kpi.daily_kpi(part, cfg.today)
-                sheets["PTS Match"] = report
-                result["booking_sheets"] = sheets
+                    reports[f"Booking Detail {name}"] = part
+                    reports[f"Booking Daily {name}"] = booking_kpi.daily_kpi(part, cfg.today)
+                reports["PTS Match"] = report
+                result["booking_reports"] = reports
                 result["booking_daily"] = booking_kpi.daily_kpi(detail, cfg.today)
                 result["booking_today"] = cfg.today
                 result["booking_lead"] = cfg.lead_days
@@ -1642,15 +1646,14 @@ if run and 1 <= len(sap_files) <= 2 and booking_ready:
                     f"{len(main):,} baris Sheet1 (jumlah baris dan Quantity SAP tetap)."
                 )
                 if len(summary[summary["Vendor's Booking KPI"] == "MIXED"]):
-                    log.append("Vendor Booking KPI: MIXED = satu line memiliki status booking berbeda; lihat Booking Detail.")
+                    log.append("Vendor Booking KPI: MIXED = satu line memiliki status booking berbeda; lihat Booking Detail di tab Vendor Booking KPI.")
                 n_check = int((report["Match Status"] != booking_kpi.R_OK).sum())
                 if n_check:
-                    log.append(f"PERINGATAN: {n_check:,} PTS perlu diperiksa di sheet PTS Match.")
+                    log.append(f"PERINGATAN: {n_check:,} PTS perlu diperiksa di laporan PTS Match pada tab Vendor Booking KPI.")
             cap_in = read_excel_file(cap_file) if cap_file else None
             result["pivot"] = build_capacity_pivot(result["df"], cap_in, log.append)
             result["excel"] = to_excel_bytes(
                 result["df"], result["qty_report"], result["dash_only"], result["orig_cols"], result["pivot"],
-                result.get("booking_sheets"),
             )
             result["log"] = log
             result["shape_awal"] = df_raw.shape
@@ -1690,17 +1693,17 @@ if "pgd_cleaner_result" in st.session_state:
     )
 
     tab_names = ["Hasil", "Ringkasan Compare", "Capacity Pivot", "Qty Mismatch Report", "Dashboard Not in SAP", "Log"]
-    if res.get("booking_sheets"):
+    if res.get("booking_reports"):
         tab_names.append("Vendor Booking KPI")
     tabs = st.tabs(tab_names)
     tab_data, tab_sum, tab_cap, tab_qty, tab_dash, tab_log = tabs[:6]
 
-    if res.get("booking_sheets"):
+    if res.get("booking_reports"):
         with tabs[6]:
             st.caption(
                 f"Tanggal acuan {res['booking_today']:%m/%d/%Y}; "
                 f"Max Booking = ECRD / Ex-Plan / PODD - {res['booking_lead']} hari. "
-                "KPI harian menggunakan detail alokasi PTS. Sheet1 tetap satu baris per line SAP."
+                "KPI harian menggunakan detail alokasi PTS. File Excel hanya menambah 12 kolom booking di Sheet1."
             )
             daily = res["booking_daily"]
             due_qty = daily["Total_Qty"].sum()
@@ -1710,8 +1713,8 @@ if "pgd_cleaner_result" in st.session_state:
             m2.metric("Ontime Qty", f"{ontime_qty:,.0f}")
             m3.metric("Booking KPI", f"{ontime_qty / due_qty:.1%}" if due_qty else "—")
             st.dataframe(for_display(daily), use_container_width=True, hide_index=True)
-            sheet = st.selectbox("Laporan Booking", list(res["booking_sheets"]), key="pgd_booking_report")
-            st.dataframe(for_display(res["booking_sheets"][sheet]), use_container_width=True, hide_index=True)
+            report_name = st.selectbox("Laporan Booking (preview saja)", list(res["booking_reports"]), key="pgd_booking_report")
+            st.dataframe(for_display(res["booking_reports"][report_name]), use_container_width=True, hide_index=True)
             st.caption("Untuk line dengan beberapa PTS, tanggal yang berbeda tersedia pada Booking Detail; tanggal tersebut dikosongkan di Sheet1 agar tetap bertipe tanggal.")
 
     with tab_data:
